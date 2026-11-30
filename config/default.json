@@ -17,7 +17,9 @@
     "max_tokens": 150000,
     "keep_recent_chars": 60000,
     "keep_summaries": 5,
-    "summary_max_chars": 30000
+    "summary_max_chars": 30000,
+    "state_max_files": 10,
+    "state_max_chars": 10000
   },
   "tools": {
     "result_limit": 50000,

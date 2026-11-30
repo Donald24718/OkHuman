@@ -17,6 +17,8 @@ import (
 type PatchResult struct {
 	Applied []string
 	Restart []string
+	// Reject 非空 = 这一段配置被拒（跨键校验，不是单键取值问题），调用方按 400 回。
+	Reject string
 }
 
 // applyConfigPatch 把配置补丁应用到全局活对象 + 本实例 agent。
@@ -62,6 +64,11 @@ func applyConfigPatch(a *AgentState, patch map[string]interface{}, logf func(for
 	// 压缩参数），最后原子换入 CfgRef——读方要么拿旧配置要么拿新配置，完整一致。
 	old := a.Cfg()
 	nc := config.DeepMerge(old, patch)
+	// 跨键校验（小邻 A6）：判据与启动时同一份（config.StateLayerWindowProblem），只是
+	// 这里**拒绝**——人刚选的这组数不可用，得让他看见并改掉；启动那侧只警告，见 config.Load。
+	if msg := config.StateLayerWindowProblem(nc.Context); msg != "" {
+		return PatchResult{Reject: msg}
+	}
 	if has("llm") && llmCfgOf(nc.LLM) != llmCfgOf(old.LLM) {
 		client := llm.NewOpenAiClient(llmCfgOf(nc.LLM))
 		client.SetLogger(func(m string) { logf("%s", m) }) // 热更重建的客户端也要有协议层异常留痕（畸形帧等）
@@ -81,6 +88,8 @@ func applyConfigPatch(a *AgentState, patch map[string]interface{}, logf func(for
 			CharsPerToken:    nc.Context.CharsPerToken,
 			KeepSummaries:    nc.Context.KeepSummaries,
 			SummaryMaxChars:  nc.Context.SummaryMaxChars,
+			StateMaxFiles:    nc.Context.StateMaxFiles,
+			StateMaxChars:    nc.Context.StateMaxChars,
 		})
 	}
 	if has("tools") { // 工具超时热更新（2026-10-02）：重建工具表 + 新上限，下条命令生效

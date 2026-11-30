@@ -334,6 +334,7 @@ const maxBodyBytes = 256 << 20
 // —— 这类只按端点累计次数，每 noisyLogWindow（1 小时）一行汇总。
 var noisyGetPaths = map[string]bool{
 	"/queue": true, "/status": true, "/health": true, "/history": true, "/events/poll": true,
+	"/state": true, // 外部插件会按轮查在册清单（小邻 A10）
 }
 
 // noisyLogWindow 高频端点汇总行的最小间隔（2026-10-19 主人定：一小时一行）。
@@ -368,6 +369,11 @@ var numChecks = map[string]func(interface{}) bool{
 	// chars_per_token：0/负数 → 估算 Infinity/恒超阈（每条消息白压一次）；过大 →
 	// 严重低估 → 永不压缩 → 撑爆模型上下文。英文 ~4 字符/token，20 已极宽松。
 	"chars_per_token": func(v interface{}) bool { n, ok := v.(float64); return ok && n > 0 && n <= 20 },
+	// 状态层两个上限（见 context/state.go）。两个都是报错口径、不会被偷偷改写，所以取值
+	// 直接定死：个数 >50 是"把整个目录挂上来"的误用；单文件 <100 字符没有意义，
+	// >200k 则一个文件就吃掉大部分上下文预算。
+	"state_max_files": func(v interface{}) bool { n, ok := v.(float64); return ok && n >= 1 && n <= 50 },
+	"state_max_chars": func(v interface{}) bool { n, ok := v.(float64); return ok && n >= 100 && n <= 200000 },
 	"result_limit":    func(v interface{}) bool { n, ok := v.(float64); return ok && n > 1000 },
 	"fg_timeout_sec":  func(v interface{}) bool { n, ok := v.(float64); return ok && n > 0 && n <= 86400 }, // ≤24h（秒）
 	"warn_after":      func(v interface{}) bool { n, ok := v.(float64); return ok && n >= 2 },
@@ -415,6 +421,12 @@ func (ap *App) route(w http.ResponseWriter, r *http.Request) {
 		ap.handleEventsPoll(w, r)
 	case r.Method == http.MethodPost && path == "/inject":
 		ap.handleInject(w, r)
+	case r.Method == http.MethodGet && path == "/state":
+		ap.handleStateList(w, r)
+	case r.Method == http.MethodPost && path == "/state/add":
+		ap.handleStateAdd(w, r)
+	case r.Method == http.MethodPost && path == "/state/remove":
+		ap.handleStateRemove(w, r)
 	case r.Method == http.MethodPost && path == "/strip-injects":
 		ap.handleStripInjects(w, r)
 	case r.Method == http.MethodGet && path == "/attachments":
@@ -597,6 +609,10 @@ func (ap *App) handleConfigPost(w http.ResponseWriter, r *http.Request) {
 	}
 	// 应用（单实例：全局 = 本实例）
 	rl := applyConfigPatch(ap.state.Agent, patch, ap.state.logf)
+	if rl.Reject != "" {
+		writeJSON(w, 400, map[string]interface{}{"error": rl.Reject})
+		return
+	}
 	// 落盘结果必须如实上报（2026-10-18 复查修 1）：旧实现把 AtomicWriteFile 的错误
 	// 吞掉，无论成败都打"已保存并即时生效"并回 ok:true → 盘满/只读/权限变了时，
 	// 用户以为改动扛得住重启，实际重启后回到旧值，且日志里查不到失败痕迹。

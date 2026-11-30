@@ -245,7 +245,11 @@ func makeCm(a *AgentState) *ctxmgr.Manager {
 		CharsPerToken:    cfg.Context.CharsPerToken,
 		KeepSummaries:    cfg.Context.KeepSummaries,
 		SummaryMaxChars:  cfg.Context.SummaryMaxChars,
+		StateMaxFiles:    cfg.Context.StateMaxFiles,
+		StateMaxChars:    cfg.Context.StateMaxChars,
 	}, sp, cfg.Data.Dir)
+	// 状态层接到工具表（每次建 Manager 都要接，见 statelayer.go）
+	wireStateLayer(m)
 	m.SetSessionNo(int(a.SessionNo.Load()))
 	m.AddCompressListener(func(e ctxmgr.CompressEvent) { pushCompressLog(a, e) })
 	// 自我生命感知（2026-09-20）：本实例端口/pid/源码位置 + LLM 端口/pid，compose 时

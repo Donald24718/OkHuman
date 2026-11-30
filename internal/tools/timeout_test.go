@@ -85,8 +85,26 @@ func TestModelCanLowerButNotRaise(t *testing.T) {
 func TestSpecTextStableAtLiveValues(t *testing.T) {
 	Configure(30*1000, 60000*1000)
 	specs := Specs()
-	if len(specs) != 1 || specs[0].Name != "bash" {
-		t.Fatalf("工具表异常：%+v", specs)
+	// 2026-11-29：加了第二个元工具 state。这张表整体在 KV 前缀里，所以两个工具的
+	// 文本都要钉住，工具数量也要钉住（多一个少一个同样是前缀变化）。
+	if len(specs) != 2 || specs[0].Name != "bash" || specs[1].Name != "state" {
+		names := []string{}
+		for _, sp := range specs {
+			names = append(names, sp.Name)
+		}
+		t.Fatalf("工具表异常（应为 bash + state）：%v", names)
+	}
+	wantState := "管理「状态层」：把指定文本文件注册进上下文，并由系统持续维持它的当前版本。" +
+		"add=只登记（正文要到下一次思考之前才进上下文，**这一轮我看不到它**；要现在看就用 bash cat）；此后这个文件被改动（谁改的都行），系统会在下一次思考之前自动注入新版，我不必去 cat（我自己在这一轮里用 bash 改了它也一样：下一次工具调用之前就会注入新版，我会在上下文里看到自己刚写的内容）；" +
+		"remove=取消注册，此前注入的内容一律作废；list=列出当前在册文件、各自字符数与当下的上限。" +
+		"两条上限都是直接报错、不截断也不隐式淘汰：在册个数已满要先 remove，单文件超过字符上限就拒绝注入。" +
+		"path 必须是绝对路径。只把**长期有效**的东西放进来（说明文档、我自己的项目笔记）；" +
+		"一次性的东西不要注册——它会每轮都占上下文。要读内容本身用 bash，本工具只管注册与取消。"
+	if specs[1].Description != wantState {
+		t.Errorf("state 描述文本变了（会毁 KV 前缀）：\n得：%s\n望：%s", specs[1].Description, wantState)
+	}
+	if len(specs[1].Parameters.Required) != 1 || specs[1].Parameters.Required[0] != "action" {
+		t.Errorf("state 参数 Required 变了：%+v", specs[1].Parameters.Required)
 	}
 	want := "执行 bash 命令（异步并行；输出超长被截断时，全文已写入 log 文件、截断处会给出路径，用 bash 的 cat / grep / tail 抓回）。" +
 		"前台等待 30 秒未完成自动转后台（你收到通知后继续干活，结果在轮内下一个工具调用间隙或下一次 run 带回来）；命令总时长超 60000 秒被强制终止（整个命令进程组）。" +

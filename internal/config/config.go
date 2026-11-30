@@ -75,6 +75,11 @@ type ContextCfg struct {
 	// SummaryMaxChars：单条总结正文的硬上限（utf16 计数，思考不计）。超出直接截断，
 	// 并在注入时提醒模型这条是硬截断的。
 	SummaryMaxChars int `json:"summary_max_chars"`
+	// StateMaxFiles / StateMaxChars：状态层在册文件个数上限 / 单文件字符上限（utf16
+	// 计数，与 summary_max_chars 同一把尺）。两个都是**报错**口径：满了要调用方显式
+	// 取消注入，超了不截断、不静默跳过（见 context/state.go）。
+	StateMaxFiles int `json:"state_max_files"`
+	StateMaxChars int `json:"state_max_chars"`
 }
 
 type ToolsCfg struct {
@@ -210,7 +215,38 @@ func Load(root string) (*Config, error) {
 	if v := os.Getenv("OKHUMAN_DATA_DIR"); v != "" {
 		cfg.Data.Dir = v
 	}
+	// 跨键校验放在所有来源合并之后（含 env）。启动时**只警告不拒载**：状态层没注册也会
+	// 因为一组没用的上限把整个实例锁在小窗口外面起不来（小黑 N2-A 实测这是行为回归）；
+	// 人主动改这组数的地方（POST /config）才拒绝。判据同一个函数，不写两份。
+	if msg := StateLayerWindowProblem(cfg.Context); msg != "" {
+		fmt.Fprintf(os.Stderr, "[config] %s\n", msg)
+	}
 	return cfg, nil
+}
+
+// StateLayerWindowProblem 跨键校验（小邻 A6 / 小黑 F5）：状态层两个上限的乘积折算是
+// **常驻**内容，超过模型窗口就是"真注册满必然装不下"——真注册满之后每轮都会做一场
+// 注定无效的压缩，请求还是超窗。两个键各自看都合法，只能在合并之后判。返回 "" = 没问题。
+// 配置里没有这两个键时按 context.NormalizeCfg 的兜底值算（0×0 会静默放过一组从没被
+// 检查过的组合，小黑 N2-B）。
+func StateLayerWindowProblem(c ContextCfg) string {
+	cpl := c.CharsPerToken
+	if cpl <= 0 {
+		return ""
+	}
+	files, chars := c.StateMaxFiles, c.StateMaxChars
+	if files < 1 {
+		files = 10
+	}
+	if chars < 1 {
+		chars = 10000
+	}
+	est, win := float64(files)*float64(chars), float64(c.MaxTokens)*cpl
+	if est <= win {
+		return ""
+	}
+	return fmt.Sprintf("context.state_max_files=%d × state_max_chars=%d 折算 %.0f 字符，超过窗口 llm.max_tokens=%d × chars_per_token=%.2f（=%.0f 字符）。状态层是常驻内容，这个组合一旦真注册满就永远装不下：请把两个上限调小。",
+		files, chars, est, c.MaxTokens, cpl, win)
 }
 
 // msToSec 旧毫秒键 → 新秒键（2026-10-18：配置里所有毫秒单位统一改秒）。

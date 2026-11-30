@@ -349,6 +349,10 @@
       </div>
     </div>
     <div class="card">
+      <h2>状态层 · 常驻注入的文件 <span class="right" id="stStateN"></span></h2>
+      <div id="stState"></div>
+    </div>
+    <div class="card">
       <h2>上下文尾部预览 <span class="right">最近 5 条原文</span></h2>
       <div id="stRaw"></div>
     </div>
@@ -482,7 +486,8 @@ function renderHistoryEntry(e) {
     // 历史消息不带语义类型（落盘格式里没有 kind）→ 这里只能继续按前缀分气泡。
     // 只影响展示样式；要彻底去掉这条前缀依赖，得给会话消息加类型字段（动落盘
     // 格式与 KV 前缀），不在本次改动范围内。
-    } else String(e.content).startsWith(BG_NOTICE_PREFIX) ? chatSysHtml(e.content) : chatUserHtml(e.content); // 历史里的后台通知也画系统气泡（2026-09-14）
+    } else if (String(e.content).startsWith(BG_NOTICE_PREFIX) || String(e.content).startsWith(STATE_ITEM_PREFIX)) chatSysHtml(e.content); // 历史里的后台通知、状态层注入项都画系统气泡（2026-09-14 / 2026-11-30）
+    else chatUserHtml(e.content);
     return;
   }
   if (e.role === "assistant") {
@@ -746,6 +751,9 @@ function chatUser(text, queued) {
 /* 后台结果通知（2026-09-14 空闲发车）：与 server formatBackgroundNotice 同前缀。
  * 自动发车轮 / 队列里的这类消息画成系统气泡，不当作用户输入 */
 const BG_NOTICE_PREFIX = "（系统通知：";
+// 状态层注入项在会话里就是一条 role=user 的消息（Go 侧 StateMarker）。不归类的话，
+// 我注册的文件全文会在界面上画成"主人说的话"。与后台通知同族处理：系统气泡。
+const STATE_ITEM_PREFIX = "[状态层]";
 /* 队列条目的语义（2026-10-25）：服务端现在随队列/事件带 kind（bg_notice / user），
  * 有 kind 就按 kind 分气泡；kind 缺失（旧服务端、或本就没有类型的通道如 /history、
  * run_msg）退回前缀判定。前缀判定是展示层的降级路径，不再参与任何行为判定。 */
@@ -1195,7 +1203,7 @@ async function manualStripInjects() {
 }
 
 async function resetSession() {
-  if (!confirm("重置会话？\n当前上下文将清空，会话编号 +1。\n重置前会自动把旧会话全文落盘到 session-records/（全文存档，含系统提示词与全部消息原文）。")) return;
+  if (!confirm("重置会话？\n当前上下文将清空，会话编号 +1。\n重置前会自动把旧会话全文落盘到 session-records/（全文存档，含系统提示词与全部消息原文）。\n状态层里注册的常驻文件也会被一并清空（文件本身不动，只是不再常驻上下文）。")) return;
   try {
     const j = await apiPost("/reset", {});
     // record 缺失 = 后端是旧版（不返回该字段），此时不说"未落盘"，免得谎报
@@ -1222,7 +1230,7 @@ async function loadStatus() {
     <div class="kv"><b>消息</b><span>${s.context.messages} 条（${fmtBytes(s.context.msg_chars)}）</span></div>
     <div class="kv"><b>历史总结（窗口）</b><span>${s.context.summary_count || 0} / ${s.context.summary_limit ?? "-"} 条（正文合计 ${fmtBytes(s.context.summary_chars)}）${s.context.summary_truncated ? ` · 其中 ${s.context.summary_truncated} 条已硬截断（上限 ${s.context.summary_max_chars} 字符/条）` : ""}</span></div>
     ${(s.context.summaries || []).map(sm => `<div class="kv"><b>·</b><span class="mono" style="font-size:12px">seq ${sm.seq_from}-${sm.seq_to} · ${sm.chars} 字符${sm.truncated ? ` · ⚠硬截断（原 ${sm.orig_chars}）` : ""} · ${new Date(sm.created_at).toISOString().slice(0,16)} · 原文 ${esc(sm.record_file || "-")}</span></div>`).join("")}
-    <div class="kv"><b>总 token（估算）</b><span class="mono">${s.context.total_tokens}${ctxLimitHint(s.context.total_tokens)}（消息 ${s.context.msg_tokens} + 总结 ${s.context.summary_tokens}）</span></div>
+    <div class="kv"><b>总 token（估算）</b><span class="mono">${s.context.total_tokens}${ctxLimitHint(s.context.total_tokens)}（消息 ${s.context.msg_tokens} + 总结 ${s.context.summary_tokens}${s.context.state_snapshot_tokens ? ` + 状态层快照 ${s.context.state_snapshot_tokens}` : ''}）</span></div>
     <div class="kv"><b>上下文构成</b><span class="mono" style="font-size:12px">[summaries ×${s.context.summary_count || 0}] → [messages ×${s.context.messages}]</span></div>`;
   $("stPrompt").innerHTML = `
     <div class="kv"><b>来源</b><span>${s.system_prompt.fallback ? '<span class="tag pause">内置默认（目录缺失）</span>' : esc(s.system_prompt.files.map((f) => f.name).join(", "))}</span></div>
@@ -1260,6 +1268,26 @@ async function loadStatus() {
         ${e.kind === "stop" ? '<span class="tag fail">强停</span>' : e.kind === "warn" ? '<span class="tag pause">告警</span>' : ""}
         <span class="dim">${timeAgo(e.at)}</span> <span style="font-size:12px">${esc(e.detail)}</span></div>`).join("")
     : '<div class="empty">暂无告警（好事）</div>';
+  // 状态层（2026-11-30）：清单与上限取 GET /state，字符/token 取本页已有的 s.context.state_*。
+  // 两组数不能混加：state_item_* 已含在"消息"那一栏里（状态注入项就是消息），
+  // state_snapshot_* 才是总数里独立的一项。
+  try {
+    const st = await api("/state");
+    const items = st.items || [];
+    $("stStateN").textContent = `在册 ${items.length} / ${st.max_files} 个`;
+    $("stState").innerHTML = (items.length
+      ? `<table><tr><th>文件</th><th>字符</th><th>登记于 seq</th></tr>${items.map((it) => `<tr><td class="mono" style="font-size:12px">${esc(it.path)}</td><td class="mono">${it.missing ? '<span class="tag fail">当前读不到</span>' : it.chars + (it.chars > st.max_chars ? ' <span class="tag fail">超单文件上限，不会注入</span>' : "")}</td><td class="mono">${it.added_seq || "-"}</td></tr>`).join("")}</table>`
+      : '<div class="empty">状态层为空（我用内置的 state 工具，或外部经 POST /state/add 注册文件）</div>')
+      + `<div class="kv" style="margin-top:8px"><b>上限</b><span>${st.max_files} 个文件 · 单文件 ${st.max_chars} 字符</span></div>`
+      + `<div class="kv"><b>上下文里的状态注入项</b><span>${s.context.state_items || 0} 条（${fmtBytes(s.context.state_item_chars || 0)}；这部分已计入上面"消息"那一栏，不重复加）</span></div>`
+      + (s.context.state_snapshot_chars
+        ? `<div class="kv"><b>快照（压缩后按注册表重建）</b><span>${fmtBytes(s.context.state_snapshot_chars)} · ${s.context.state_snapshot_tokens || 0} tok（已计入总 token）</span></div>`
+        : `<div class="kv"><b>快照</b><span class="dim">还没有——第一次压缩时按注册表重建一份</span></div>`);
+  } catch (e) {
+    $("stStateN").textContent = "";
+    // 404 = 后端还没有状态层这条路由（旧二进制）。此刻界面先于后端升级，说清是版本问题。
+    $("stState").innerHTML = `<div class="empty">读不到 /state：${esc(e.message)}${/404/.test(e.message) ? "（这个后端的版本还没有状态层，重启后才会有）" : ""}</div>`;
+  }
 }
 
 /* ================= 提示词页 ================= */
@@ -1358,6 +1386,8 @@ const CFG_SCHEMA = [
     { key: "attachment_tokens", label: "attachment_tokens：一个附件（图片/音频等非文本 part）按多少 token 计（直接按 token 记，0=不计；llama.cpp mtmd 下 1920×1080 原图实际约 2000）", type: "number" },
     { key: "keep_summaries", label: "keep_summaries：上下文里保留几条历史总结（滑动窗口：超过就丢弃最旧一条，不做合并）", type: "number", note: "1–20" },
     { key: "summary_max_chars", label: "summary_max_chars：单条总结正文的硬上限（超出直接截断，并在上下文里提醒模型这条是硬截断的；压缩轮的思考不计入正文）", type: "number", note: "1000–200000" },
+    { key: "state_max_files", label: "state_max_files：状态层同时常驻注入的文本文件个数上限（超出去注册就报错，不自动淘汰旧的）", type: "number", note: "1–50" },
+    { key: "state_max_chars", label: "state_max_chars：状态层单个文件的字符上限（超出的文件不注入，上下文里只给一行「超限未纳入」）", type: "number", note: "100–200000；注意 llm.max_tokens × chars_per_token 是窗口字符上限，两个上限的乘积超过它会被 /config 拒绝" },
   ]},
   { section: "tools", title: "工具", fields: [
     { key: "fg_timeout_sec", label: "fg_timeout_sec：前台执行超时（秒，超时转后台）", type: "number", note: "1–86400" },

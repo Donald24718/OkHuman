@@ -55,6 +55,11 @@ type Cfg struct {
 	// SummaryMaxChars：单条总结正文的硬上限（utf16 计数；压缩轮的思考不计入正文）。
 	// 超出直接截断，并在注入时提醒模型这条是硬截断的。
 	SummaryMaxChars int
+	// 状态层（见 state.go）：在册文件个数上限 / 单文件字符上限（utf16 计数，与
+	// SummaryMaxChars 同一把尺）。两个都是**报错**口径：满了要调用方显式 remove，
+	// 超了不截断。非法值（<1）在 NormalizeCfg 里退回默认，不静默变成"不限制"。
+	StateMaxFiles int
+	StateMaxChars int
 }
 
 // NormalizeCfg 兜底归一：窗口条数或摘要上限取到非法值时退回安全默认。
@@ -67,6 +72,14 @@ func NormalizeCfg(c Cfg) Cfg {
 	}
 	if c.SummaryMaxChars < 1000 {
 		c.SummaryMaxChars = 30000
+	}
+	if c.StateMaxFiles < 1 {
+		c.StateMaxFiles = 10
+	}
+	// 只兜退化值（0/负数 = 谁都进不来），不做"看着小就改写"：手改配置文件写 500
+	// 是明确意图，按 500 生效；合理的用户区间由 /config 的 numChecks 挡（≥100）。
+	if c.StateMaxChars < 1 {
+		c.StateMaxChars = 10000
 	}
 	return c
 }
@@ -97,6 +110,9 @@ type Manager struct {
 	persistL                      []listener[func(*types.SessionState, int)]
 	listenSeq                     int      // 监听器编号（按 id 注销，不按函数指针）
 	selfInfo                      SelfInfo // 自我生命感知输入（动态注入 2026-09-20）
+	// 状态层的"上下文里已经有什么"台账：路径 → 已注入内容的哈希（或 stateSync* 哨兵）。
+	// 只在内存：旧的状态项跨重启本就不在上下文，Restore 里按注册表"进过快照"的哈希接上。
+	synced map[string]string
 }
 
 // NewManager 新建（空会话）
@@ -108,6 +124,7 @@ func NewManager(client llm.LlmClient, cfg Cfg, systemPrompt string, recordDir st
 		est:          NewEst(cfg.CharsPerToken, cfg.AttachmentTokens),
 		systemPrompt: systemPrompt,
 		session:      &types.SessionState{Messages: []types.RawEntry{}},
+		synced:       map[string]string{},
 		recordDir:    recordDir,
 	}
 }
@@ -142,6 +159,10 @@ func (m *Manager) snapshotLocked() *types.SessionState {
 	snap := &types.SessionState{ID: m.session.ID}
 	// Summaries 元素值拷贝（条目一经创建不再原地改，切片本身会被窗口重切）
 	snap.Summaries = append([]types.SummaryEntry(nil), m.session.Summaries...)
+	// 状态层同样要进快照：persist 走的就是这条路径，漏了等于每次落盘都把注册表和
+	// 快照丢掉，重启后状态层为空。（StateRef 全是值字段，元素拷贝即可）
+	snap.StateRefs = append([]types.StateRef(nil), m.session.StateRefs...)
+	snap.StateSnapshot = m.session.StateSnapshot
 	snap.Messages = make([]types.RawEntry, len(m.session.Messages))
 	copy(snap.Messages, m.session.Messages)
 	return snap
@@ -182,6 +203,16 @@ func (m *Manager) Restore(state *types.SessionState) {
 	m.session = state
 	if state.Messages == nil {
 		m.session.Messages = []types.RawEntry{}
+	}
+	// 台账按注册表接上：ref.Hash 的语义是「上下文里此刻有的是哪一版」，非空就说明这份
+	// 全文还在恢复出来的历史里，不必重注。这里**不看有没有快照**——没压缩过的会话（新会话、
+	// 轻会话，常态）重启后同样不该把全文再注第二遍（小邻 A1 实测：原实现只在有快照时接，
+	// 于是那条主路径不成立）。哈希为空的（读不到/超上限、或从未注入过）照常走注入流程。
+	m.synced = map[string]string{}
+	for _, r := range state.StateRefs {
+		if r.Hash != "" {
+			m.synced[r.Path] = r.Hash
+		}
 	}
 	m.mu.Unlock()
 }
@@ -270,8 +301,10 @@ func (m *Manager) AddMessage(e *types.RawEntry) {
 	m.changeMu.Lock()
 	defer m.changeMu.Unlock()
 	m.mu.Lock()
-	m.session.Messages = append(m.session.Messages, *e)
-	m.seq++
+	m.seq++ // 先自增：第一条的 Seq 是 1，与 batchSeqRange 的"1 起"同一口径
+	en := *e
+	en.Seq = m.seq
+	m.session.Messages = append(m.session.Messages, en)
 	m.mu.Unlock()
 
 	m.maybeCompress()
@@ -340,6 +373,9 @@ func (m *Manager) estimateTotalLocked() int {
 	for _, e := range m.session.Messages {
 		t += EstimateMessageTokens(e, m.est)
 	}
+	// 状态层快照真在上下文里（由 ComposeMessages 注入），必须计入总量：漏了它，
+	// 10×10000 字符的状态层会让 estimate 少算几万 token，该压的时候不压。
+	t += EstimateTokens(m.session.StateSnapshot, m.cfg.CharsPerToken)
 	return t
 }
 
@@ -370,13 +406,54 @@ func batchSeqRange(totalSeq, nMsg, nBatch int) (int, int) {
 	return from, from + nBatch - 1
 }
 
+// seqRangeOfBatch 一批消息真实覆盖的 seq 区间（含端点）。条目自带 Seq 时取 min/max：
+// 中途删过（状态项在压缩时被裁掉）也不会错位。空洞是如实的：原文文件按 seq 命名，取范围。
+// 批里只要有一条没有 Seq（旧数据），整批退回按条数反推，不混两种口径。
+func seqRangeOfBatch(batch []types.RawEntry, totalSeq, nMsg int) (int, int) {
+	from, to, seen := 0, 0, 0
+	for _, e := range batch {
+		if e.Seq <= 0 {
+			continue
+		}
+		if seen == 0 || e.Seq < from {
+			from = e.Seq
+		}
+		if e.Seq > to {
+			to = e.Seq
+		}
+		seen++
+	}
+	if seen < len(batch) {
+		return batchSeqRange(totalSeq, nMsg, len(batch))
+	}
+	return from, to
+}
+
 func (m *Manager) doCompress(batch []types.RawEntry) compressOutcome {
 	m.mu.Lock()
 	ts := m.recordTsLocked()
 	recordPath, recErr := m.writeSessionRecordLocked(ts, "压缩")
 	m.lastRecordPath, m.lastRecordErr = recordPath, recErr
 	beforeChars := sessionChars(m.session, m.est)
-	prefix := m.composeLocked()
+	// 状态层不进压缩输入（2026-11-29 主人定）：压缩轮既不看状态内容、也不因压缩追加
+	// 状态项。状态项本身随 batch 一起被删；删完按注册表重建快照（见下面提交处）。
+	// 代价如实说明：这条 prefix 与主循环的不一致，压缩那一次要付全量 prefill。
+	prefix := withoutStateMessages(m.composeLocked())
+	// 小影 2026-11-29 A2：批次里若只剩状态注入项，滤完就没有任何可总结的正文——
+	// 那时不该付一次 LLM 往返、更不该提交一条空总结（它照样占 keep_summaries 一格）。
+	// 直接裁掉并刷新快照；走"降级"口径（改了会话、没有总结），不谎报成压缩成功。
+	if len(withoutStateEntries(batch)) == 0 {
+		n := len(batch)
+		// 保留窗里若有状态项也一并裁掉：这里同样刷新了快照，留着就是同一文件两份全文
+		// （小邻 A3）。mid-window 删除不会错位 seq 区间——区间按条目自带的 Seq 取。
+		m.session.Messages = withoutStateEntries(m.session.Messages[n:])
+		m.refreshStateSnapshotLocked()
+		note := fmt.Sprintf("待压的 %d 条全是状态层注入项，没有正文可总结：已直接丢弃（保留窗里的状态项也一并裁掉，免得与快照重复）并按注册表刷新快照，未生成总结", n)
+		m.emitLocked("history", note, "", false, beforeChars, nil)
+		m.mu.Unlock()
+		m.emitPersist()
+		return compressOutcome{keepWin: m.cfg.KeepRecentChars, Note: note, Changed: true}
+	}
 	streamIdleMS := m.cfg.StreamIdleMS
 	maxChars, keepWin := m.cfg.SummaryMaxChars, m.cfg.KeepSummaries
 	nMsg := len(m.session.Messages)
@@ -385,14 +462,17 @@ func (m *Manager) doCompress(batch []types.RawEntry) compressOutcome {
 	// 是 seq-N+1..seq，最旧 B 条是 seq-N+1..seq-N+B。旧公式写成 seq-B+1..seq，
 	// 系统性偏出 keep 窗条数 → 每条总结的注入头"覆盖 seq a-b"、压缩指令、/history、
 	// /status 全是错值（2026-11-13 第四轮 N6，错自 cfc5315）。
-	seqFrom, seqTo := batchSeqRange(m.seq, nMsg, len(batch))
+	seqFrom, seqTo := seqRangeOfBatch(batch, m.seq, nMsg)
 	m.mu.Unlock()
 
 	instruction := fmt.Sprintf(
 		"本次待压缩的是本会话最旧的 %d 条消息（第 1 到第 %d 条，seq %d-%d）。"+
 			"它们之后的 %d 条消息是保留的最近原文，另有 %d 条已有的历史总结："+
-			"这些只作背景，不要重写、不要把它们合并进本条总结。\n",
-		len(batch), len(batch), seqFrom, seqTo, nMsg-len(batch), nSum) + compressPromptBody
+			"这些只作背景，不要重写、不要把它们合并进本条总结。\n"+
+			// 状态层注入项在 seq 区间里，但已从本轮输入中排除（见上面 prefix 的过滤）：
+			// 不说明，模型会去找它看不见的消息、或把它当遗漏。
+			"这个范围里以 %s 开头的状态层注入项已被排除，不参与总结，也不会被转述。\n",
+		len(batch), len(batch), seqFrom, seqTo, nMsg-len(batch), nSum, StateMarker) + compressPromptBody
 
 	const scope = "history"
 	const maxAttempts = 3
@@ -427,7 +507,13 @@ func (m *Manager) doCompress(batch []types.RawEntry) compressOutcome {
 			m.mu.Unlock()
 			return compressOutcome{keepWin: keepWin, Note: "内部不一致：待压批次与实际会话不匹配，会话未改动"}
 		}
-		m.session.Messages = m.session.Messages[len(batch):]
+		// 落在保留窗里的状态注入项也删掉：keepWindowLocked 只按字符划窗，不会替我删它，
+		// 留着就是同一份文件两份全文（快照已经把最新版带上了）。纯 append 只在压缩前成立，
+		// 压缩点是全链路唯一允许改写已存在消息的地方。
+		m.session.Messages = withoutStateEntries(m.session.Messages[len(batch):])
+		// 压缩后刷新状态层：被删掉的状态增量项换成一份按当前文件重建的全文快照，
+		// 注入位置在全部历史之前（见 ComposeMessages）。前缀此刻已断，重写它免费。
+		m.refreshStateSnapshotLocked()
 		origChars := textutil.UTF16Len(res.Text)
 		// 提醒行本身也计入上限：先算出提醒，再按 剩余空间 截正文 ——
 		// 保证"注入的这条正文"始终 ≤ summary_max_chars，不靠事后超一点。
@@ -621,6 +707,8 @@ func (m *Manager) hardTruncateLocked(recordPath string) {
 	if k := m.cfg.KeepSummaries; k > 0 && len(m.session.Summaries) > k {
 		m.session.Summaries = m.session.Summaries[len(m.session.Summaries)-k:]
 	}
+	m.session.Messages = withoutStateEntries(m.session.Messages) // 同上：留下的状态项会与快照重复
+	m.refreshStateSnapshotLocked()                               // 硬截断同样裁掉了状态项：按注册表补回快照
 	m.emitLocked("history", fmt.Sprintf("压缩 3 次均无响应 → 硬截断保留最近 %d 字符（丢弃 %d 条，完整记录 %s）", acc, n-keep, recordPath), ref, false, before, nil)
 }
 

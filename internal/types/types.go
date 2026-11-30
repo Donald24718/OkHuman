@@ -160,6 +160,11 @@ type RawEntry struct {
 	ToolCalls        []ToolCall `json:"tool_calls,omitempty"`
 	ToolCallID       *string    `json:"tool_call_id,omitempty"`
 	ReasoningContent *string    `json:"reasoning_content,omitempty"`
+	// Seq 本条产生时的会话序号（1 起，与 Manager.seq 同步）。带上它，"这批覆盖 seq 几到
+	// 几"直接取 min/max，不必从条数反推——反推只在"只从头部删过"时成立，而压缩会从保留窗
+	// **中间**删掉状态层注入项（2026-11-29），那条前提会破（小邻 A2 实测：摘要头写
+	// seq 3-5，真实消息是 3,5,6）。老数据没这个字段（0）→ 计算处退回反推。
+	Seq int `json:"seq,omitempty"`
 }
 
 // SummaryEntry 一条历史总结（滑动窗口里的一条）。Content 只存正文：表头、
@@ -182,6 +187,25 @@ type SessionState struct {
 	ID        int            `json:"id"`
 	Summaries []SummaryEntry `json:"summaries"`
 	Messages  []RawEntry     `json:"messages"`
+	// 状态层（2026-11-29 主人定）：被注入上下文的文本文件注册表 + 压缩后重建的快照块。
+	// StateRefs 是唯一的真相（注册/取消只改它），压缩不清它、重启从盘上恢复。
+	// StateSnapshot 只在压缩那一刻按注册表重建，注入位置在全部历史之前；
+	// 未压缩过时为空——那时状态项以增量形式混在 Messages 里（见 context.StateMarker）。
+	StateRefs     []StateRef `json:"state_refs,omitempty"`
+	StateSnapshot string     `json:"state_snapshot,omitempty"`
+}
+
+// StateRef 状态层里一个在册文件。注册表是唯一真相：压缩按它重建快照，重启也从盘上
+// 读回它（读侧在 persist.LoadSessionFile——只改写侧会让特性重启即失效）。
+// 只存三个字段。Hash 的含义是「上下文里此刻有的是哪一版」：注入成功、或快照带进正文时
+// 写当前哈希；读不到 / 超上限 / 从未注入时为**空**（= 上下文里没有它的正文）。重启时用它
+// 接上「上下文里已有什么」的内存台账。这个语义是小邻第二轮掰正的——原先只按「进过快照」
+// 维护，没压缩过的会话一重启就白注一份全文（那是常态，不是边角）。
+// 不存 size/mtime：变化只认内容哈希，多存两个字段只是把边角 bug 写进持久化格式。
+type StateRef struct {
+	Path     string `json:"path"`
+	Hash     string `json:"hash"`
+	AddedSeq int    `json:"added_seq"` // 注册时的会话序号：按清单能对上是哪一刻挂上去的
 }
 
 // ---------- 事件流 ----------

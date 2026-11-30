@@ -1,7 +1,10 @@
 package tools
 
-// 工具系统（2026-09-07）：唯一元工具 bash。一切外部操作（文件读写改、搜索、
-// 抓被截断的 log 全文）都靠 bash 完成。
+// 工具系统（2026-09-07）：元工具只有 bash —— 一切外部操作（文件读写改、搜索、
+// 抓被截断的 log 全文）都靠它。2026-11-29 加了第二个元工具 state（状态层的注册/
+// 取消/查看）：它的语义不在本包（真相在 internal/context），这里只有工具表与一根
+// 接线（SetStateHandler）：不直接 import context——本包是被 context 调用的低层，
+// 且 /reset 会换 Manager 实例，接线让"当前是哪个 Manager"这件事留在 server 手里。
 //
 // 工具表由配置现生成（2026-10-02：命令总时长上限从硬编码 600s 改为
 // tools.timeout_sec 可配）：同配置 → 逐字同文本 → KV 前缀稳定。改 tools 段
@@ -171,7 +174,52 @@ func buildTools(fgMS, timeoutMS int) []types.ToolSpec {
 				Required: []string{"command"},
 			},
 		},
+		{
+			Name: "state",
+			Description: "管理「状态层」：把指定文本文件注册进上下文，并由系统持续维持它的当前版本。" +
+				"add=只登记（正文要到下一次思考之前才进上下文，**这一轮我看不到它**；要现在看就用 bash cat）；此后这个文件被改动（谁改的都行），系统会在下一次思考之前自动注入新版，我不必去 cat（我自己在这一轮里用 bash 改了它也一样：下一次工具调用之前就会注入新版，我会在上下文里看到自己刚写的内容）；" +
+				"remove=取消注册，此前注入的内容一律作废；list=列出当前在册文件、各自字符数与当下的上限。" +
+				"两条上限都是直接报错、不截断也不隐式淘汰：在册个数已满要先 remove，单文件超过字符上限就拒绝注入。" +
+				"path 必须是绝对路径。只把**长期有效**的东西放进来（说明文档、我自己的项目笔记）；" +
+				"一次性的东西不要注册——它会每轮都占上下文。要读内容本身用 bash，本工具只管注册与取消。",
+			Parameters: types.ToolParameters{
+				Type: "object",
+				Properties: map[string]interface{}{
+					"action": map[string]interface{}{"type": "string", "enum": []string{"add", "remove", "list"},
+						"description": "add 注册 / remove 取消注册 / list 查看在册清单"},
+					"path": map[string]interface{}{"type": "string",
+						"description": "要注册或取消的文本文件绝对路径（action=list 时省略）"},
+				},
+				Required: []string{"action"},
+			},
+		},
 	}
+}
+
+// stateHandler 状态层动作的执行方（2026-11-29）。
+//
+// 为什么是接线而不是直接调用：状态层的真相在 context 包里，而本包是被 context 调用的
+// 低层（再 import 回去就是包级依赖加重，且 /reset 会换 Manager 实例）。所以照 Configure / SetSelfID 的
+// 路子，由 server 建 Manager 时把方法接进来。用 atomic.Pointer：/reset 会重建
+// Manager，换接线的同时可能正有工具调用在读（与 context 里 resolveInject 同一处理）。
+var stateHandler atomic.Pointer[func(map[string]interface{}) (string, error)]
+
+// SetStateHandler 接入/替换状态层执行方（传 nil = 摘掉，之后的调用按错误处理）。
+func SetStateHandler(fn func(map[string]interface{}) (string, error)) {
+	if fn == nil {
+		stateHandler.Store(nil)
+		return
+	}
+	stateHandler.Store(&fn)
+}
+
+// toolState 元工具 state：这里只校验参数形状，语义全在接线的执行方（context）。
+func toolState(args map[string]interface{}) (string, error) {
+	h := stateHandler.Load()
+	if h == nil {
+		return "", fmt.Errorf("状态层未接线（内部错误：server 没把状态层接入工具表）")
+	}
+	return (*h)(args)
 }
 
 // numArg 数值参数取数：JSON 解码恒为 float64，但 Go 侧调用方可能传 int/int64——
@@ -198,8 +246,10 @@ func ExecuteTool(name string, args map[string]interface{}) (string, error) {
 	switch name {
 	case "bash":
 		return toolBash(args) // 参数错误 → error，由 agent 并入 ToolFailPrefix 字符串（与 TS throw→catch 等价）
+	case "state":
+		return toolState(args) // 语义在接线的执行方（context），这里只透传（见 stateHandler）
 	default:
-		return "", fmt.Errorf("未知工具: %s（唯一元工具是 bash）", name)
+		return "", fmt.Errorf("未知工具: %s（元工具只有 bash 与 state）", name)
 	}
 }
 

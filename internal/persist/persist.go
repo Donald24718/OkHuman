@@ -268,14 +268,115 @@ func LoadSessionFile(dir string) (*Snapshot, error) {
 			return nil, fmt.Errorf("第 %d 条消息形状不被接受（role 须为字符串，content 须为字符串或数组）", i)
 		}
 	}
-	snap := &Snapshot{No: *d.No, Seq: *d.Seq, State: &types.SessionState{ID: 1, Summaries: sums}}
+	refs, err := stateRefsFromJSON(st)
+	if err != nil {
+		return nil, fmt.Errorf("state_refs：%w", err)
+	}
+	snap := &Snapshot{No: *d.No, Seq: *d.Seq, State: &types.SessionState{ID: 1, Summaries: sums, StateRefs: refs}}
+	if s, ok := st["state_snapshot"].(string); ok {
+		snap.State.StateSnapshot = s
+	}
 	if v, ok := st["id"].(float64); ok {
 		snap.State.ID = int(v)
 	}
 	for _, e := range msgs {
 		snap.State.Messages = append(snap.State.Messages, entryFromJSON(e))
 	}
+	backfillEntrySeqs(snap.State.Messages, snap.Seq)
 	return snap, nil
+}
+
+// backfillEntrySeqs 给没有 seq 的条目补号。不补，区间计算就只能整批退回按条数反推，而
+// 新代码会在保留窗**中间**删状态项，反推会整体偏一位（小黑第三轮实证：摘要头声称
+// seq 7-7，真实是 6）。按三种情况：
+//   - 整段都没有（补丁前落盘的会话）：那时的代码只从**头部**删过（压缩裁头、硬截断裁头），
+//     所以幸存的 N 条正好是 seq 空间的尾段 S-N+1..S，补出来是准的。
+//   - 前缀没有、后面有记录的：以第一条带号的下标为锚倒推（旧数据必然在它之前）。
+//   - 带号的之后又出现没号的：真实代码不会产生（追加一律编号），那是手写过的文件，
+//     按前一条 +1 续上，至少保持单调。
+//
+// 补不出的（倒推到 0 以下）留 0，由区间计算退回反推。
+func backfillEntrySeqs(msgs []types.RawEntry, totalSeq int) {
+	n := len(msgs)
+	if n == 0 {
+		return
+	}
+	k := -1
+	for i, e := range msgs {
+		if e.Seq > 0 {
+			k = i
+			break
+		}
+	}
+	if k < 0 {
+		base := totalSeq - n + 1
+		for i := range msgs {
+			if base+i > 0 {
+				msgs[i].Seq = base + i
+			}
+		}
+		return
+	}
+	for i := k - 1; i >= 0; i-- {
+		if msgs[i].Seq > 0 {
+			continue
+		}
+		if msgs[i+1].Seq-1 > 0 {
+			msgs[i].Seq = msgs[i+1].Seq - 1
+		}
+	}
+	for i := k + 1; i < n; i++ {
+		if msgs[i].Seq == 0 && msgs[i-1].Seq > 0 {
+			msgs[i].Seq = msgs[i-1].Seq + 1
+		}
+	}
+}
+
+// stateRefsFromJSON 解析状态层注册表。任何一项形状不对就整份拒载（与 validEntry 同
+// 口径）：带着半份注册表继续跑，压缩后的快照会凭空少几个文件，比启动即报错更难查。
+// 快照正文（state_snapshot）是个普通字符串，由调用方直接取。
+func stateRefsFromJSON(st map[string]interface{}) ([]types.StateRef, error) {
+	v, ok := st["state_refs"]
+	if !ok || v == nil {
+		return nil, nil
+	}
+	arr, ok := v.([]interface{})
+	if !ok {
+		return nil, fmt.Errorf("state_refs 非数组")
+	}
+	out := make([]types.StateRef, 0, len(arr))
+	for i, it := range arr {
+		o, ok := it.(map[string]interface{})
+		if !ok {
+			return nil, fmt.Errorf("state_refs 第 %d 项非对象", i)
+		}
+		p, ok := o["path"].(string)
+		if !ok || p == "" {
+			return nil, fmt.Errorf("state_refs 第 %d 项缺 path", i)
+		}
+		if !filepath.IsAbs(p) {
+			// 与写侧 normStatePath 同一口径：状态层要跨重启存活，相对路径换个工作目录
+			// 就读不到了。手写过的 session.json 也不能绕过这条。
+			return nil, fmt.Errorf("state_refs 第 %d 项 path 不是绝对路径：%q", i, p)
+		}
+		r := types.StateRef{Path: p}
+		if h, ok := o["hash"]; ok {
+			s, ok := h.(string)
+			if !ok {
+				return nil, fmt.Errorf("state_refs 第 %d 项 hash 不是字符串", i)
+			}
+			r.Hash = s
+		}
+		if n, ok := o["added_seq"]; ok {
+			f, ok := n.(float64)
+			if !ok {
+				return nil, fmt.Errorf("state_refs 第 %d 项 added_seq 不是数字", i)
+			}
+			r.AddedSeq = int(f)
+		}
+		out = append(out, r)
+	}
+	return out, nil
 }
 
 // summariesFromJSON 解析摘要窗口（旧→新顺序原样保留）。
@@ -350,6 +451,11 @@ func validEntry(e interface{}) bool {
 func entryFromJSON(e interface{}) types.RawEntry {
 	eo := e.(map[string]interface{})
 	out := types.RawEntry{Role: eo["role"].(string)}
+	if f, ok := eo["seq"].(float64); ok {
+		// 读不回来 = 重启后所有条目都是 0，seq 区间只能退回"按条数反推"，
+		// 中途删过（状态项被裁）就又错位了（小邻 A2）——写侧写了就得读侧读回。
+		out.Seq = int(f)
+	}
 	if s, ok := eo["content"].(string); ok {
 		out.Content = s
 	} else if arr, ok := eo["content"].([]interface{}); ok {

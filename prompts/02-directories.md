@@ -16,6 +16,9 @@
    才退回 `ls plugins/` 或通用工具。**凭记忆/常识跳过这一步 = 违规。**
 3. **改完某插件/skill 的 README 或 meta.json** → 刷 scout 索引 `curl -X POST http://127.0.0.1:8480/reindex`
 4. **任务落在某 skill 适用范围内** → 先 `cat` 对应 SKILL.md 照做
+   同一份母文档（插件 README / SKILL.md）在一个任务里被 `cat` 到第二次，就别再 `cat`：用 `state` 把它注册进状态层，
+   此后系统把它的当前版本维持在上下文里（不必重读、也不会被压缩掉）。只注册母文档，不注册子文档；
+   只读一次的别注册；名额（`context.state_max_files`）用满先 `state remove` 掉本任务不再用的。
 
 具体有什么插件/技能，不在此枚举——以 scout 索引为准。
 

@@ -1,7 +1,8 @@
 package context
 
 // 请求组装（2026-08-18）：把会话状态转成发给 LLM 的请求。
-// - summary → 第 2 条 user 消息（marker 前缀），保持 role 交替合法
+// - 状态层快照（只在压缩后存在）→ 紧跟 system，在所有历史之前（见 state.go 语义 3）
+// - summary → 快照之后的第一条 user 消息（marker 前缀），保持 role 交替合法
 // - 孤儿 tool（无对应 assistant.tool_calls）→ 降级 user 文本
 // - inject_ref → 经全局侧车解析器换成真实 parts（compose 时读文件 + 缓存）
 //
@@ -82,6 +83,12 @@ func ComposeMessages(session *types.SessionState, systemPrompt string) []types.M
 		}
 	}
 	out := []types.Message{{Role: "system", Content: systemPrompt}}
+	// 状态层快照（只在压缩后存在）插在**全部历史之前**。正文自带 StateMarker 前缀，
+	// 压缩输入按该前缀排除它。注册后未经压缩的状态项不走这里 —— 那时它们是消息流里
+	// 的增量项（见 state.go），位置就是发生时刻。
+	if session.StateSnapshot != "" {
+		out = append(out, types.Message{Role: "user", Content: session.StateSnapshot})
+	}
 	for i, sm := range session.Summaries {
 		out = append(out, types.Message{Role: "user", Content: RenderSummary(i, len(session.Summaries), sm)})
 	}
@@ -200,7 +207,9 @@ func messageChars(m types.RawEntry, e Est) int {
 
 // sessionChars 会话总字符数（全部消息，含 summary）
 func sessionChars(session *types.SessionState, est Est) int {
-	n := 0
+	// 状态层快照也是常驻内容，必须计入：漏了它，压缩报告里的"压缩前 N 字符"与节省值
+	// 都系统性偏小（2026-11-29 四方审计 A4；驱动压缩阈值的 estimateTotalLocked 已经算它）。
+	n := textutil.UTF16Len(session.StateSnapshot)
 	for _, e := range session.Messages {
 		n += messageChars(e, est)
 	}
@@ -255,6 +264,16 @@ type ContextStats struct {
 	TotalTokens     int           `json:"total_tokens"`
 	MsgChars        int           `json:"msg_chars"`
 	SummaryChars    int           `json:"summary_chars"`
+	// 状态层明细（2026-11-30）。两组**不能混加**：
+	//   StateItem* = 上下文里那些状态注入项，已经算在 Msg* 里（它们就是消息）；
+	//   StateSnapshot* = 压缩后按注册表重建的那份快照，不是消息，是 TotalTokens 的第三项。
+	// 不列出来，那两个上限花掉多少就没人能核对；列成一个相加的数就会算错，故分开命名。
+	StateFiles          int `json:"state_files"`
+	StateItems          int `json:"state_items"`
+	StateItemChars      int `json:"state_item_chars"`     // ⊆ MsgChars
+	StateItemTokens     int `json:"state_item_tokens"`    // ⊆ MsgTokens
+	StateSnapshotChars  int `json:"state_snapshot_chars"` // 计入 TotalTokens 的第三项
+	StateSnapshotTokens int `json:"state_snapshot_tokens"`
 }
 
 // ContextStatsOf 会话状态 → /health 统计
@@ -278,12 +297,28 @@ func ContextStatsOf(session *types.SessionState, cpl float64, attachTokens int, 
 		stats = append(stats, SummaryStat{SeqFrom: sm.SeqFrom, SeqTo: sm.SeqTo, CreatedAt: sm.CreatedAt,
 			Chars: ch, OrigChars: sm.OrigChars, Truncated: sm.Truncated, RecordFile: sm.RecordFile})
 	}
+	// 快照也在上下文里，TotalTokens 不带它就是虚低（小影 A6）。它既不是消息也不是摘要，
+	// 所以只进总数，不并进 MsgTokens / SummaryTokens 任何一项。
+	snapChars := textutil.UTF16Len(session.StateSnapshot)
+	snapTokens := EstimateTokens(session.StateSnapshot, cpl)
+	stateItems, itemChars, itemTokens := 0, 0, 0
+	for _, e := range session.Messages {
+		if !isStateEntry(e) {
+			continue
+		}
+		stateItems++
+		itemChars += messageChars(e, est)
+		itemTokens += EstimateMessageTokens(e, est)
+	}
 	return ContextStats{
 		Messages: len(session.Messages), SummaryCount: len(session.Summaries),
 		SummaryLimit: keepSummaries, SummaryMaxChars: summaryMaxChars,
 		SummaryTruncCnt: truncCnt, SummaryStats: stats,
 		MsgTokens: msgTokens, SummaryTokens: summaryTokens,
-		TotalTokens: msgTokens + summaryTokens,
+		TotalTokens: msgTokens + summaryTokens + snapTokens,
 		MsgChars:    msgChars, SummaryChars: summaryChars,
+		StateFiles: len(session.StateRefs), StateItems: stateItems,
+		StateItemChars: itemChars, StateItemTokens: itemTokens,
+		StateSnapshotChars: snapChars, StateSnapshotTokens: snapTokens,
 	}
 }

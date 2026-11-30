@@ -417,6 +417,9 @@ func (a *Agent) llmCall(ctx context.Context, emit func(types.AgentEvent), totals
 	}
 
 	var resp *types.Response
+	// 状态层变化检测只在真要发 LLM 请求之前做：没人思考时不做无用功，被唤醒后思考
+	// 之前就先拿到新内容。压缩请求走 cm 内部、不经过这里 —— 压缩不制造新内容。
+	a.cm.SyncState()
 	err := a.streamOnce(callCtx, client, a.cm.Compose(), onDelta, &resp)
 
 	a.mu.Lock()

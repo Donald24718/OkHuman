@@ -13,7 +13,6 @@ import (
 	"strings"
 
 	"okhuman/internal/llm"
-	"okhuman/internal/tools"
 	"okhuman/internal/types"
 )
 
@@ -51,20 +50,17 @@ type CompressOpts struct {
 // 2026-11-05：删掉旧"最多 3 轮、比较基准长度、取最短一轮"的迭代压缩 ——
 // 摘要长度改由 context.summary_max_chars 硬截断管（manager 里截），
 // 旧的"不劣于输入"约束不再需要，也就不留这套代码。
-// 带工具调用 → 无工具白名单重发一次；重发成功就用重发的，重发失败才保留第一次结果），保持原行为。
+// 压缩轮**不带工具表**（2026-11-29 主人定）：旧实现照主循环带上整张 tools.Specs()，
+// 模型真吐出 tool_calls 才改走"无工具白名单重发一次"——等于每次压缩先付一次注定
+// 浪费的往返。压缩轮提示词本来就要求"不要调用任何工具"，能力上不损失。
 func CompressOnce(ctx context.Context, client llm.LlmClient, prefix []types.Message, scope string, instruction string, opts CompressOpts) (*CompressResult, error) {
 	req := make([]types.Message, len(prefix), len(prefix)+1)
 	copy(req, prefix)
 	req = append(req, types.Message{Role: "user", Content: CompressMarker(scope) + instruction})
 
-	resp, err := client.CompleteStream(ctx, req, tools.Specs(), opts.OnDelta, opts.IdleMS)
+	resp, err := client.CompleteStream(ctx, req, nil, opts.OnDelta, opts.IdleMS)
 	if err != nil {
 		return nil, err
-	}
-	if len(resp.ToolCalls) > 0 {
-		if resp2, err2 := client.CompleteStream(ctx, req, nil, opts.OnDelta, opts.IdleMS); err2 == nil {
-			resp = resp2
-		}
 	}
 	return &CompressResult{Text: strings.TrimSpace(types.AsString(resp.Content)), Thinking: resp.ReasoningContent}, nil
 }
