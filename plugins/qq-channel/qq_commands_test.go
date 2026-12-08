@@ -18,6 +18,7 @@ func TestAgentCommandOf(t *testing.T) {
 	yes := map[string]string{
 		"/stop": "stop", " /STOP ": "stop", "/停止": "stop", "/停": "stop", "/中断": "stop",
 		"/restart": "restart", "/reset": "restart", " /重开": "restart", "/重置": "restart",
+		"/clear": "clear", "/清附件": "clear", " /剥离附件 ": "clear",
 	}
 	for in, want := range yes {
 		got, ok := agentCommandOf(in)
@@ -95,7 +96,7 @@ func TestMakeOnCommandRestartReportsCountButNotLocalPath(t *testing.T) {
 	f := &fakeInstance{h: map[string]func(http.ResponseWriter){
 		"/reset": jsonHandler(map[string]interface{}{
 			"ok": true, "session": 10,
-			"record": "<内存盘>/inst/session-records/ctx-9-2026-10-18.txt", "record_msgs": 974,
+			"record": "/mnt/ramdisk/inst/session-records/ctx-9-2026-10-18.txt", "record_msgs": 974,
 		}),
 		"/queue": jsonHandler(map[string]interface{}{"running": false, "queued": []string{}}),
 	}}
@@ -134,6 +135,50 @@ func TestMakeOnCommandRestartOldInstanceNoRecordField(t *testing.T) {
 	}
 	if !strings.Contains(reply, "新会话 #3") || !strings.Contains(reply, "不回报全文存档路径") {
 		t.Errorf("旧实例（无 record 字段）文案不对：%s", reply)
+	}
+}
+
+// /clear（2026-11-24）= 实例 /strip-injects：只报条数，不泄漏 id 与本机路径。
+func TestMakeOnCommandClearStrips(t *testing.T) {
+	f := &fakeInstance{h: map[string]func(http.ResponseWriter){
+		"/strip-injects": jsonHandler(map[string]interface{}{
+			"ok": true, "stripped": []string{"inj-1", "inj-2"}, "count": 2,
+			"failed": []string{"inj-3: open /media/xhy/…/inj-3.json: no such file"},
+		}),
+	}}
+	srv := httptest.NewServer(f)
+	defer srv.Close()
+	reply, err := makeOnCommand(srv.URL, "inst-1", func(string) {})("clear")
+	if err != nil {
+		t.Fatalf("clear 出错：%v", err)
+	}
+	if !f.called("POST /strip-injects") {
+		t.Errorf("没调 /strip-injects，calls=%v", f.calls)
+	}
+	for _, want := range []string{"inst-1", "2 个", "不可撤销", "另有 1 个剥离失败"} {
+		if !strings.Contains(reply, want) {
+			t.Errorf("文案缺 %q：%s", want, reply)
+		}
+	}
+	for _, bad := range []string{"inj-1", "/media/", "/mnt/", "/home/"} {
+		if strings.Contains(reply, bad) {
+			t.Errorf("不该外泄 %q：%s", bad, reply)
+		}
+	}
+}
+
+func TestMakeOnCommandClearNothingToStrip(t *testing.T) {
+	f := &fakeInstance{h: map[string]func(http.ResponseWriter){
+		"/strip-injects": jsonHandler(map[string]interface{}{"ok": true, "stripped": []string{}, "count": 0, "failed": []string{}}),
+	}}
+	srv := httptest.NewServer(f)
+	defer srv.Close()
+	reply, err := makeOnCommand(srv.URL, "x", func(string) {})("clear")
+	if err != nil {
+		t.Fatalf("count=0 不该报错：%v", err)
+	}
+	if !strings.Contains(reply, "没有可剥离") || !strings.Contains(reply, "没动任何东西") {
+		t.Errorf("count=0 要说清两种成因并保证未改动：%s", reply)
 	}
 }
 

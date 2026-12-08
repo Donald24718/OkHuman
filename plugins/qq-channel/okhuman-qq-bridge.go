@@ -527,7 +527,7 @@ type QQChannel struct {
 	tokenFile     string
 	onStream      func(string) error
 	onAttachments func(string) error           // 2026-09-15 方向A：附件落盘后 /inject 路径文本通知
-	onCommand     func(string) (string, error) // 2026-10-18：QQ 侧 /stop /restart
+	onCommand     func(string) (string, error) // 2026-10-18：QQ 侧 /stop /restart；2026-11-24 加 /clear
 	sendReplyFn   func(string, string) error   // 回复出口（默认 = sendReply；测试可注入）
 	logf          func(string)
 
@@ -2003,6 +2003,8 @@ func agentCommandOf(text string) (string, bool) {
 		return "stop", true
 	case "/restart", "/reset", "/重开", "/重置":
 		return "restart", true
+	case "/clear", "/清附件", "/剥离附件":
+		return "clear", true
 	}
 	return "", false
 }
@@ -2191,6 +2193,36 @@ func makeOnCommand(instanceURL, instanceID string, logf func(string)) func(strin
 			}
 			if after.queued > 0 {
 				fmt.Fprintf(sb, "\n注意：重置后又有 %d 条消息在队列里。", after.queued)
+			}
+			return sb.String(), nil
+		case "clear":
+			// 2026-11-24：QQ 里清附件 = 实例 /strip-injects（把注入附件的侧车**永久**回写成
+			// 文本提示，之后的调用不再发原内容；只碰外部注入附件，不碰工具结果）。
+			// count=0 有两种成因（没有附件 / 已被剥离过），文案分开说。
+			j, code, err := postAgentEndpoint(base+"/strip-injects", 10*time.Second)
+			if err != nil {
+				return "", fmt.Errorf("实例 %s /strip-injects 请求失败：%v", instanceID, err)
+			}
+			if code < 200 || code >= 300 {
+				return "", fmt.Errorf("实例 %s /strip-injects %d：%s", instanceID, code, agentErrDetail(j))
+			}
+			n, nf := 0, 0
+			if v, ok := j["count"].(float64); ok {
+				n = int(v)
+			}
+			if v, ok := j["failed"].([]interface{}); ok {
+				nf = len(v)
+			}
+			sb := &strings.Builder{}
+			if n > 0 {
+				fmt.Fprintf(sb, "已剥离注入附件 → 实例 %s（/strip-injects %d）：%d 个\n", instanceID, code, n)
+				sb.WriteString("之后的每次调用都不再发送这些附件的原内容。永久生效、不可撤销——要再看就得重新发一遍附件。")
+			} else {
+				fmt.Fprintf(sb, "实例 %s 没有可剥离的注入附件（/strip-injects %d）：本会话没有外部注入附件，或它们已被剥离过。\n", instanceID, code)
+				sb.WriteString("没动任何东西。要清整段上下文发 /restart。")
+			}
+			if nf > 0 { // 失败明细带本机路径，不进 QQ；明细在实例日志
+				fmt.Fprintf(sb, "\n另有 %d 个剥离失败，明细见实例日志。", nf)
 			}
 			return sb.String(), nil
 		default:
@@ -2449,7 +2481,7 @@ func main() {
 	genPath := filepath.Join(cfg.Shared.DataDir, "channels", "qq", "bridge.gen")
 	os.MkdirAll(filepath.Dir(genPath), 0755)
 	myGen := newGenToken()
-	// **默认不抢占**（2026-12-08：已经有桥在跑就不许再起一个去挤它）。判活靠心跳：持有者每次
+	// **默认不抢占**（主人 2026-12-08：已经有桥在跑就不许再起一个去挤它）。判活靠心跳：持有者每次
 	// 看门狗自检都重写 bridge.gen，它的 mtime 就是心跳；超过 leaseDead 没心跳才当没人在做工。
 	// 要主动接管：--takeover 或 QQ_BRIDGE_TAKEOVER=1（旧桥仍在，会自己让位退 0）。
 	takeover := os.Getenv("QQ_BRIDGE_TAKEOVER") == "1"
