@@ -2231,6 +2231,47 @@ func botIDs(bs []BotCfg) string {
 	return strings.Join(out, "、")
 }
 
+// cmdOutbox：列出各 bot 的待发文件（只读：不起服务、不碰租约）。
+// 「列出来是空的」≠「已发出」——发出的凭证只有日志行「文件已发：<name>」。
+func cmdOutbox(cfg *BridgeConfig, args []string) int {
+	outRoot := filepath.Join(cfg.Shared.DataDir, "channels", "qq", "outbox")
+	ds, err := os.ReadDir(outRoot)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "读不到 outbox（%s）：%v\n", outRoot, err)
+		return 1
+	}
+	n := 0
+	for _, d := range ds {
+		if !d.IsDir() {
+			continue
+		}
+		fs, _ := os.ReadDir(filepath.Join(outRoot, d.Name()))
+		for _, f := range fs {
+			if f.IsDir() || f.Name() == ".staging" {
+				continue
+			}
+			info, ierr := f.Info()
+			sz := int64(-1)
+			if ierr == nil {
+				sz = info.Size()
+			}
+			fmt.Printf("%s/%s  %d 字节\n", d.Name(), f.Name(), sz)
+			n++
+		}
+	}
+	fmt.Printf("待投递 %d 个（0 = 没有卡着的文件；是否已发出只看日志行「文件已发：<name>」）\n", n)
+	return 0
+}
+
+// leaseAge：bridge.gen 的 mtime 距今多久＝"上一个持有者还在不在做工"。
+func leaseAge(path string) (time.Duration, error) {
+	st, err := os.Stat(path)
+	if err != nil {
+		return 0, err
+	}
+	return time.Since(st.ModTime()), nil
+}
+
 func cmdAttach(cfg *BridgeConfig, args []string) int {
 	var file, botWant, instWant string
 	dry := false
@@ -2389,6 +2430,15 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "attach" {
 		os.Exit(cmdAttach(cfg, os.Args[2:]))
 	}
+	if len(os.Args) > 1 && os.Args[1] == "outbox" {
+		os.Exit(cmdOutbox(cfg, os.Args[2:]))
+	}
+	// 未知的位置参数＝打错命令，不等于"我要起一个桥"（12-08：`okhuman-qq-bridge outbox` 一路走到让位，
+	// 把自启单元里在跑的桥挤得退 0 退出且不会被拉起，那份待发文件压了 10 分钟没人发）。
+	if len(os.Args) > 1 && !strings.HasPrefix(os.Args[1], "-") {
+		fmt.Fprintf(os.Stderr, "未知子命令：%s（可用：attach <文件> | outbox | 无参数=起服务；要接管已在跑的桥加 --takeover）\n", os.Args[1])
+		os.Exit(2)
+	}
 	if !cfg.Shared.Enabled {
 		fmt.Println("[qq-bridge] shared.enabled=false，桥不启动（配置 enabled 为 true 启用）")
 		os.Exit(0)
@@ -2399,6 +2449,31 @@ func main() {
 	genPath := filepath.Join(cfg.Shared.DataDir, "channels", "qq", "bridge.gen")
 	os.MkdirAll(filepath.Dir(genPath), 0755)
 	myGen := newGenToken()
+	// **默认不抢占**（2026-12-08：已经有桥在跑就不许再起一个去挤它）。判活靠心跳：持有者每次
+	// 看门狗自检都重写 bridge.gen，它的 mtime 就是心跳；超过 leaseDead 没心跳才当没人在做工。
+	// 要主动接管：--takeover 或 QQ_BRIDGE_TAKEOVER=1（旧桥仍在，会自己让位退 0）。
+	takeover := os.Getenv("QQ_BRIDGE_TAKEOVER") == "1"
+	for _, a := range os.Args[1:] {
+		if a == "--takeover" {
+			takeover = true
+		}
+	}
+	const leaseDead = 6 * time.Second
+	if _, serr := os.Stat(genPath); serr == nil && !takeover {
+		for try := 0; try < 5; try++ { // 常驻 restart 时旧桥正在退场：等它心跳停（最多 10s）再接，不算抢占
+			if age, aerr := leaseAge(genPath); aerr != nil || age > leaseDead {
+				break
+			}
+			if try == 0 {
+				fmt.Printf("[qq-bridge] 已有一个桥持有 bridge.gen → 先等它退场（最多 10s），它还在做工我就不起\n")
+			}
+			time.Sleep(2 * time.Second)
+		}
+		if age, aerr := leaseAge(genPath); aerr == nil && age <= leaseDead {
+			fmt.Fprintf(os.Stderr, "[qq-bridge] 另一个桥正在做工（心跳 %s 前）→ 不抢占，退出。要接管加 --takeover；要换掉常驻那个用 systemctl --user restart qq-bridge.service\n", age.Round(time.Second))
+			os.Exit(3)
+		}
+	}
 	writeGen := func() {
 		tmp := genPath + ".tmp"
 		if err := os.WriteFile(tmp, []byte(myGen+"\n"), 0644); err != nil {
@@ -2438,6 +2513,7 @@ func main() {
 				continue
 			}
 			if strings.TrimSpace(string(b)) == myGen {
+				writeGen() // 心跳：mtime＝"我还在做工"，别人靠它判断能不能起新桥
 				continue
 			}
 			logf("bridge.gen 已被新一代持有 → 让位退出（本进程停止转发与 msg_seq 取号）")
@@ -2551,6 +2627,9 @@ func main() {
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	for s := range sigCh {
+		if tok, rerr := os.ReadFile(genPath); rerr == nil && strings.TrimSpace(string(tok)) == myGen {
+			os.Remove(genPath) // 退场就放下令牌：常驻 restart 时新桥不用等心跳过期
+		}
 		if s == syscall.SIGTERM {
 			os.Exit(0)
 		}

@@ -25,7 +25,7 @@ cd "<本目录>" && go build -o okhuman-qq-bridge okhuman-qq-bridge.go
 
 - `channels/qq/tokens/<botId>.json`：access_token 盘缓存（原子写；QQ 返回的 `expires_in` 兼容字符串/数字两种形态，`json.Number` 解析——2026-09-19 修的移植 bug）
 - `channels/qq/msg_seq`：c2c 消息序号持久化（QQ 要求单调递增，重启从盘恢复，归 1 可能被拒）
-- `channels/qq/bridge.gen`：单实例**让位令牌**（2026-11-08 起取代 bridge.lock；内容 = 当前持有者的随机令牌，不含 PID）。新桥写它即接管，旧桥 2s 内自检令牌不是自己就退 0 —— **再起一个不必先杀旧的**，也不会再有陈旧锁挡门
+- `channels/qq/bridge.gen`：单实例**让位令牌**（2026-11-08 起取代 bridge.lock；内容 = 当前持有者的随机令牌，不含 PID；PID 会被复用，不能拿来判活）。**2026-12-08 起默认不抢占**：起服务先看这文件的 mtime＝持有者的**心跳**（看门狗每 2s 重写一次），6s 内有心跳就不起、exit 3；只有 `--takeover` / `QQ_BRIDGE_TAKEOVER=1` 才主动接管，被接管的旧桥 2s 内自检令牌不是自己就退 0（再起一个不必先杀旧的）。持有者收到 SIGTERM/SIGINT 会删掉自己的令牌 → `systemctl restart` 不必等心跳过期；进程被硬杀没清令牌时，心跳一停 6s 后新桥自动接管，所以也不会再有陈旧锁挡门
 
 ## 目录
 
