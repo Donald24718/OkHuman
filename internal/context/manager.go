@@ -46,8 +46,10 @@ type CompressEvent struct {
 
 // Cfg 压缩参数（POST /config 热更新，对应 config.context）
 type Cfg struct {
-	MaxTokens        int
-	KeepRecentChars  int
+	MaxTokens       int
+	KeepRecentChars int // 正常压缩：从最新往回保留这么多字符的原文
+	// HardTruncChars：降级（三次没正文）时硬截断的保留预算，从最新往收到这个字符数就停。
+	// 不设（0）= 只留最新一条 —— 那是最狠的降级，所以默认值给在 config/default.json 里。
 	HardTruncChars   int
 	StreamIdleMS     int
 	CharsPerToken    float64
