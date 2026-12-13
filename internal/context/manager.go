@@ -94,24 +94,19 @@ type Manager struct {
 	//（AddMessage 的 append+压缩+落盘、CompressNow）。/inject 与在飞 run
 	// 并发 AddMessage 时，旧代码两个压缩并行、各自按压缩前下标切 batch → 陈旧
 	// 下标切错位置可能丢错消息；持锁后压缩串行、下标始终有效。
-	llm llm.LlmClient
-	cfg Cfg
-	est Est // cfg 的估算口径快照（SetCfg 时重算）
-	// 最近一次压缩落盘的两个文件（session-records 全文存档 / session-summaries 总结）。
-	// 手动压缩（CompressNow）把这两个路径报给调用方，UI 才能直接给出文件位置。
-	lastRecordPath, lastSummaryPath string
-	// 写存档/总结失败的原因（路径为空时用它说明为什么空；手动压缩会把这句报给调用方）
-	lastRecordErr, lastSummaryErr error
-	systemPrompt                  string
-	session                       *types.SessionState
-	sessionNo                     int
-	recordDir                     string
-	runCtx                        *context.Context // 当前 run 的中止信号（压缩流用；/stop 时连压缩一起中止）
-	compressL                     []listener[func(CompressEvent)]
-	deltaL                        []listener[func(string, types.Delta)]
-	persistL                      []listener[func(*types.SessionState)]
-	listenSeq                     int      // 监听器编号（按 id 注销，不按函数指针）
-	selfInfo                      SelfInfo // 自我生命感知输入（动态注入 2026-09-20）
+	llm          llm.LlmClient
+	cfg          Cfg
+	est          Est // cfg 的估算口径快照（SetCfg 时重算）
+	systemPrompt string
+	session      *types.SessionState
+	sessionNo    int
+	recordDir    string
+	runCtx       *context.Context // 当前 run 的中止信号（压缩流用；/stop 时连压缩一起中止）
+	compressL    []listener[func(CompressEvent)]
+	deltaL       []listener[func(string, types.Delta)]
+	persistL     []listener[func(*types.SessionState)]
+	listenSeq    int      // 监听器编号（按 id 注销，不按函数指针）
+	selfInfo     SelfInfo // 自我生命感知输入（动态注入 2026-09-20）
 	// 状态层的"上下文里已经有什么"台账：路径 → 已注入内容的哈希（或 stateSync* 哨兵）。
 	// 只在内存：旧的状态项跨重启本就不在上下文，Restore 里按注册表"进过快照"的哈希接上。
 	synced map[string]string
@@ -383,16 +378,24 @@ type compressOutcome struct {
 	// 构成 data race（2026-11-13 第四轮 A1，-race 实抓：SetCfg 写 / CompressNow 读）。
 	keepWin     int
 	transcribed int
-	Changed     bool   // 会话是否真的被改动（含硬截断这种降级）
-	Summarized  bool   // 是否由模型生成了总结（硬截断只放占位 stub，不算）
-	Note        string // 失败或降级的原因（可为空）
+	// 这次压缩落盘的两个文件与写失败的原因。走返回值而不是 Manager 字段：唯一读者是
+	// CompressNow（2026-12-13 第六轮），藏在共享状态里要多两把锁，还会读到上次的残留。
+	recordPath, summaryPath string
+	recordErr, summaryErr   error
+	Changed                 bool   // 会话是否真的被改动（含硬截断这种降级）
+	Summarized              bool   // 是否由模型生成了总结（硬截断只放占位 stub，不算）
+	Note                    string // 失败或降级的原因（可为空）
 }
 
-func (m *Manager) doCompress(batch []types.RawEntry) compressOutcome {
+// doCompress 用具名返回值 out：存档路径在函数开头就写好了，后面六个出口都带着它走，
+// 不必每个 return 重新拼一遍（也不必把结果藏在 Manager 字段里）。
+func (m *Manager) doCompress(batch []types.RawEntry) (out compressOutcome) {
 	m.mu.Lock()
+	keepWin := m.cfg.KeepSummaries // 锁内取一次；出锁后拼文案若再读 m.cfg 会与 SetCfg 竞态
+	out.keepWin = keepWin
 	ts := m.recordTsLocked()
 	recordPath, recErr := m.writeSessionRecordLocked(ts, "压缩")
-	m.lastRecordPath, m.lastRecordErr = recordPath, recErr
+	out.recordPath, out.recordErr = recordPath, recErr
 	beforeChars := sessionChars(m.session, m.est)
 	// 状态层不进压缩输入（2026-11-29 主人定）：压缩轮既不看状态内容、也不因压缩追加
 	// 状态项。状态项本身随 batch 一起被删；删完按注册表重建快照（见下面提交处）。
@@ -408,10 +411,10 @@ func (m *Manager) doCompress(batch []types.RawEntry) compressOutcome {
 		m.refreshStateSnapshotLocked()
 		note := fmt.Sprintf("待压的 %d 条全是状态层注入项，没有正文可总结：已直接丢弃（保留窗里的状态项也一并裁掉，免得与快照重复）并按注册表刷新快照，未生成总结", n)
 		m.emitLocked("history", note, "", false, beforeChars, nil)
-		keepSummaries := m.cfg.KeepSummaries // 锁内取：出锁读 m.cfg 与 SetCfg 竞态（小鲸 低危 9）
 		m.mu.Unlock()
 		m.emitPersist()
-		return compressOutcome{keepWin: keepSummaries, Note: note, Changed: true}
+		out.Note, out.Changed = note, true
+		return out
 	}
 	// 转写条目取一次并留名：Count 与所有"N 条"文案都用它，不用 len(batch)。状态注入项
 	// 确实也被这次移出了会话，但它的内容由快照承载、不在这条总结里 —— 注入头"覆盖 N 条
@@ -422,18 +425,19 @@ func (m *Manager) doCompress(batch []types.RawEntry) compressOutcome {
 	transcriptChars := textutil.UTF16Len(transcript)
 	sessionNo := m.sessionNo
 	streamIdleMS := m.cfg.StreamIdleMS
-	maxChars, keepWin := m.cfg.SummaryMaxChars, m.cfg.KeepSummaries
+	maxChars := m.cfg.SummaryMaxChars
 	instruction := compressInstruction(maxChars)
 	m.mu.Unlock()
 
 	const scope = "history"
-	// 两类失败必须分开（2026-12-13 小K 指出我把旧契约合并错了）：
+	// 三类失败必须分开（2026-12-13 小K 指出我把旧契约合并错了）：
 	//   没有正文（空输出 / 空闲超时）= 主人定的"3 次都拿不到正文"→ 硬截断；
-	//   传输失败（连不上 / 被 /stop 取消）= 模型根本没被问到，动会话是错的动作 ——
-	//   旧契约就是"这类不改会话，下一轮再试"，重试一次只为盖掉瞬时抖动。
-	const maxNoText, maxTransport = 3, 2
+	//   被 /stop 取消、连不上引擎 = 模型根本没被问到 → 立刻停，会话与摘要窗都不动。
+	//   这两种都不重试（第六轮按主人"别为罕见情况加代码"把"传输重试一次"删了）：自动路径
+	//   下一条消息本来就会再来一次，手动路径把原因说清就够。
+	const maxNoText = 3
 	var res *CompressResult
-	var noText, transport int
+	var noText int
 	// 埋点自己写失败也得被说出来，而且要能数出有几轮失败（小鲸 低危 6c：原来前几轮的
 	// 错误被下一轮覆盖，只有最后一次进 note）。
 	var traceFails int
@@ -474,14 +478,14 @@ func (m *Manager) doCompress(batch []types.RawEntry) compressOutcome {
 		switch kind {
 		case "cancelled":
 			// /stop、/reset 或上一轮已收：这一轮不该再动任何东西。
-			return compressOutcome{keepWin: keepWin, Note: addTraceErr(
-				"本轮已被停止/取消：压缩中止，会话未改动")}
+			out.Note = addTraceErr("本轮已被停止/取消：压缩中止，会话未改动")
+			return out
 		case "transport":
-			transport++
-			if transport >= maxTransport {
-				return compressOutcome{keepWin: keepWin, Note: addTraceErr(fmt.Sprintf(
-					"压缩请求 %d 次都连不上（%s）：会话未改动，下一轮再试", transport, why))}
-			}
+			// 不重试：连不上 = 这一轮根本没问到模型。自动路径下一条消息还会再来一次，
+			// 手动路径直接把话说明白 —— 为一次抖动加一层重试，读者要多理解一个计数器
+			// 和一个上限（2026-12-13 第六轮按主人的"别为罕见情况加代码"删掉）。
+			out.Note = addTraceErr("压缩请求连不上（" + why + "）：会话未改动，下一轮再试")
+			return out
 		default:
 			noText++
 			if noText >= maxNoText {
@@ -504,7 +508,8 @@ func (m *Manager) doCompress(batch []types.RawEntry) compressOutcome {
 						traceLast = terr
 					}
 				}
-				return compressOutcome{keepWin: keepWin, Changed: changed, Summarized: false, Note: addTraceErr(note)}
+				out.Changed, out.Summarized, out.Note = changed, false, addTraceErr(note)
+				return out
 			}
 		}
 		m.emit(scope, fmt.Sprintf("压缩第 %d 次未拿到正文（%s，%s）：重试", attempt, kind, why), "", false, beforeChars, nil)
@@ -514,7 +519,8 @@ func (m *Manager) doCompress(batch []types.RawEntry) compressOutcome {
 		// 内部不一致：没有原文可删（或批次大于会话）。此时若继续放 summary，
 		// 上下文只会**变长**却报"压缩成功"，所以直接退出（2026-11-13 四方审计）。
 		m.mu.Unlock()
-		return compressOutcome{keepWin: keepWin, Note: "内部不一致：待压批次与实际会话不匹配，会话未改动"}
+		out.Note = "内部不一致：待压批次与实际会话不匹配，会话未改动"
+		return out
 	}
 	// 落在保留窗里的状态注入项也删掉：keepWindowLocked 只按字符划窗，不会替我删它，
 	// 留着就是同一份文件两份全文（快照已经把最新版带上了）。纯 append 只在压缩前成立，
@@ -543,16 +549,16 @@ func (m *Manager) doCompress(batch []types.RawEntry) compressOutcome {
 	var summaryPath string
 	// 每轮先复位再尝试：只在出错时赋值的话，任何一次历史写失败会一直挂在
 	// CompressNow 的 detail 上（对照 lastRecordErr 每轮必赋值）。2026-11-13 小影指出。
-	m.lastSummaryErr = nil
+	out.summaryErr = nil
 	if recErr == nil {
 		var sumErr error
 		summaryPath, sumErr = m.writeSummaryFileLocked(ts, body, origChars, truncated, beforeChars, recordPath)
 		if sumErr != nil {
 			summaryPath = ""
-			m.lastSummaryErr = sumErr
+			out.summaryErr = sumErr
 		}
 	}
-	m.lastSummaryPath = summaryPath
+	out.summaryPath = summaryPath
 	entry := types.SummaryEntry{Content: body, CreatedAt: time.Now().UnixMilli(),
 		// Count = 本次从会话里移除的条数（含被滤掉、不进转写的状态注入项）——
 		// 注入头"覆盖 N 条"说的是被裁范围，不是转写条数（2026-12-13 小黑 低危 7）。
@@ -592,7 +598,8 @@ func (m *Manager) doCompress(batch []types.RawEntry) compressOutcome {
 	// emitPersist 原本只在 AddMessage / 状态层路径上有，手动 /compress 之后没有任何写入，
 	// 盘上仍是压缩前的会话 —— 这时重启，这次压缩白做（旧会话原样恢复，原文不丢）。
 	m.emitPersist()
-	return compressOutcome{keepWin: keepWin, transcribed: len(transcriptEntries), Changed: true, Summarized: true}
+	out.transcribed, out.Changed, out.Summarized = len(transcriptEntries), true, true
+	return out
 }
 
 // emitCompressDelta 广播压缩流增量（WebUI "压缩中" 实时显示）
@@ -663,36 +670,29 @@ func (m *Manager) CompressNow() (string, bool) {
 	if len(batch) == 0 {
 		return fmt.Sprintf("无可压内容（全部 %d 条都在保留预算内）；要腾出空间只能缩摘要窗口，请用 /reset 或调 context.keep_summaries", n), false
 	}
-	out := m.doCompress(batch)
-	if !out.Changed {
-		return "压缩未完成：" + out.Note + "（会话未改变，没有新增总结）", false
+	res := m.doCompress(batch)
+	if !res.Changed {
+		return "压缩未完成：" + res.Note + "（会话未改变，没有新增总结）", false
 	}
-	m.mu.Lock()
-	rec, sum := m.lastRecordPath, m.lastSummaryPath
-	recErr, sumErr := m.lastRecordErr, m.lastSummaryErr
-	m.mu.Unlock()
-	if !out.Summarized {
-		// 降级路径（硬截断）：改了会话，但没有总结，不能按"已压缩"说话
-		s := out.Note
-		if rec != "" {
-			s += "\n全文存档：" + rec
-		} else if recErr != nil {
-			s += "\n全文存档写入失败：" + recErr.Error()
-		}
-		return s, true
+	// 落盘位置（或写失败的原因）拼一次，两条路径共用 —— 原来同样的三分支写了两遍。
+	archive := ""
+	if res.recordPath != "" {
+		archive = "\n全文存档：" + res.recordPath
+	} else if res.recordErr != nil {
+		archive = "\n全文存档写入失败：" + res.recordErr.Error()
 	}
-	detail := fmt.Sprintf("已提交压缩：%d 条最旧消息 → 新增 1 条总结（压缩前 %d 字符，窗口保留 %d 条）", out.transcribed, before, out.keepWin)
-	if rec != "" {
-		detail += "\n全文存档：" + rec
-	} else if recErr != nil {
-		detail += "\n全文存档写入失败：" + recErr.Error()
+	if !res.Summarized {
+		// 降级路径（硬截断）：改了会话但没有总结，不能按"已压缩"说话
+		return res.Note + archive, true
 	}
-	if sum != "" {
-		detail += "\n总结文本：" + sum
-	} else if sumErr != nil {
-		detail += "\n总结文本写入失败：" + sumErr.Error()
+	files := archive
+	if res.summaryPath != "" {
+		files += "\n总结文本：" + res.summaryPath
+	} else if res.summaryErr != nil {
+		files += "\n总结文本写入失败：" + res.summaryErr.Error()
 	}
-	return detail, true
+	return fmt.Sprintf("已提交压缩：%d 条最旧消息 → 新增 1 条总结（压缩前 %d 字符，窗口保留 %d 条）%s",
+		res.transcribed, before, res.keepWin, files), true
 }
 
 // isIdleTimeout 这条错误是不是"模型在窗口里没出声"（llm 自己的哨兵）。只有这一类连同

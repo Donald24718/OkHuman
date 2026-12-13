@@ -174,9 +174,9 @@ func (a *Agent) wireCompressEvents(emit func(types.AgentEvent)) func() {
 			"before_chars": e.BeforeChars,
 			"after_chars":  e.AfterChars,
 			"truncated":    e.Truncated, // 正文超 summary_max_chars 被硬截断
-			"sum_window":   e.Window,
 			"text":         e.Text,
-			// 当时生效的 context.keep_summaries
+			// 曾发过 sum_window（keep_summaries），前端没人读 → 删（2026-12-13 第六轮）。
+			// /status 的 compress 记录里仍带 window，那是给人查诊断用的，不是事件负载。
 		}
 		if e.Thinking != nil {
 			ev["thinking"] = *e.Thinking

@@ -228,8 +228,8 @@ func TestCompressNowTransportErrorLeavesSessionAlone(t *testing.T) {
 	if ok {
 		t.Errorf("连不上时不该报改动：%s", detail)
 	}
-	if client.calls != 2 {
-		t.Errorf("连接类错误应只重试到 %d 次，实际 %d", 2, client.calls)
+	if client.calls != 1 {
+		t.Errorf("连不上就该停（不重试），实际调了 %d 次", client.calls)
 	}
 	if len(m.Session().Messages) != before || len(m.Session().Summaries) != beforeSums {
 		t.Errorf("连不上却改了会话：%d→%d 条", before, len(m.Session().Messages))
@@ -238,8 +238,8 @@ func TestCompressNowTransportErrorLeavesSessionAlone(t *testing.T) {
 		t.Errorf("文案应说清是连不上、且下一轮再试：%s", detail)
 	}
 	lines := traceLines(t, dir)
-	if len(lines) != 2 {
-		t.Fatalf("每次尝试都要落埋点（含报错的），实际 %d 行：%v", len(lines), lines)
+	if len(lines) != 1 {
+		t.Fatalf("这一次尝试要落一行埋点，实际 %d 行：%v", len(lines), lines)
 	}
 	for _, l := range lines {
 		if !strings.Contains(l, `"outcome":"transport"`) || !strings.Contains(l, "connection refused") {
