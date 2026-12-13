@@ -1261,7 +1261,7 @@ async function loadStatus() {
   $("stCompress").innerHTML = s.compress.length
     ? s.compress.slice().reverse().map((e) => `<div style="padding:5px 0;border-bottom:1px solid rgba(42,52,68,.5);font-size:12.5px">
         <span class="tag" style="color:var(--purple)">${esc(e.scope)}</span> <span class="dim">${timeAgo(e.at)}</span>
-        <div style="font-size:12px">${esc(e.detail)} · <span class="mono">${fmtBytes(e.before)} → ${fmtBytes(e.after)} · ${e.rounds} 轮${e.forced ? " · ⚠强制截断" : ""}</span></div></div>`).join("")
+        <div style="font-size:12px">${esc(e.detail)} · <span class="mono">${fmtBytes(e.before)} → ${fmtBytes(e.after)}${e.truncated ? " · ⚠正文超上限已硬截断" : ""}</span></div></div>`).join("")
     : '<div class="empty">暂无压缩记录</div>';
   $("stDoom").innerHTML = s.doom.length
     ? s.doom.slice().reverse().map((e) => `<div style="padding:5px 0;border-bottom:1px solid rgba(42,52,68,.5);font-size:12.5px">

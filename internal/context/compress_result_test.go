@@ -5,6 +5,7 @@ package context
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 
@@ -157,5 +158,135 @@ func TestCompressNowHardTruncateDoesNotClaimSummary(t *testing.T) {
 	// "模型已生成总结"，且会话确实被改短了。
 	if len(m.Session().Messages) >= 8 {
 		t.Errorf("硬截断应当改短会话，实际仍 %d 条", len(m.Session().Messages))
+	}
+}
+
+// —— 以下三条来自 2026-12-13 小K 的复审：我把"连不上/被停止"也当成了"模型没正文"，
+// 于是用户按 /stop 反而被裁短历史；裁无可裁时还会追加占位、挤掉真摘要。
+
+func newPlainManager(dir string, client llm.LlmClient) *Manager {
+	return NewManager(client, Cfg{
+		MaxTokens: 100000, KeepRecentChars: 200, HardTruncChars: 200,
+		CharsPerToken: 1, KeepSummaries: 5, SummaryMaxChars: 30000,
+	}, "系统提示", dir)
+}
+
+func addNoise(m *Manager, n int) {
+	for i := 0; i < n; i++ {
+		m.AddMessage(&types.RawEntry{Role: "user", Content: strings.Repeat("记录内容", 60)})
+	}
+}
+
+// /stop（run 信号已取消）：压缩中止，一次都不重试，会话与摘要一律不动。
+func TestCompressNowCancelledLeavesSessionAlone(t *testing.T) {
+	dir := t.TempDir()
+	client := &stubCompressClient{err: context.Canceled}
+	m := newPlainManager(dir, client)
+	addNoise(m, 8)
+	ctx, cancel := context.WithCancel(context.Background())
+	m.SetRunSignal(&ctx)
+	cancel()
+	before, beforeSums := len(m.Session().Messages), len(m.Session().Summaries)
+	detail, ok := m.CompressNow()
+	if ok {
+		t.Errorf("被停止的压缩不该报已改动：%s", detail)
+	}
+	if client.calls != 1 {
+		t.Errorf("取消之后不该重试，实际调了 %d 次", client.calls)
+	}
+	if len(m.Session().Messages) != before || len(m.Session().Summaries) != beforeSums {
+		t.Errorf("被停止却改了会话：%d→%d 条，摘要 %d→%d 条",
+			before, len(m.Session().Messages), beforeSums, len(m.Session().Summaries))
+	}
+	if !strings.Contains(detail, "已被停止") {
+		t.Errorf("文案应说明是被停止中止的：%s", detail)
+	}
+	lines := traceLines(t, dir)
+	if len(lines) != 1 || !strings.Contains(lines[0], `"outcome":"cancelled"`) {
+		t.Fatalf("埋点应恰好一行且标 cancelled：%v", lines)
+	}
+}
+
+// 引擎连不上：这不是"模型没正文"，不能拿它去换一次硬截断。试一次盖掉抖动，
+// 然后原样留着，下一轮再试（旧契约如此，我一度把它合并错了）。
+func TestCompressNowTransportErrorLeavesSessionAlone(t *testing.T) {
+	dir := t.TempDir()
+	client := &stubCompressClient{err: errors.New("dial tcp 127.0.0.1:8080: connect: connection refused")}
+	m := newPlainManager(dir, client)
+	addNoise(m, 8)
+	before, beforeSums := len(m.Session().Messages), len(m.Session().Summaries)
+	detail, ok := m.CompressNow()
+	if ok {
+		t.Errorf("连不上时不该报改动：%s", detail)
+	}
+	if client.calls != 2 {
+		t.Errorf("连接类错误应只重试到 %d 次，实际 %d", 2, client.calls)
+	}
+	if len(m.Session().Messages) != before || len(m.Session().Summaries) != beforeSums {
+		t.Errorf("连不上却改了会话：%d→%d 条", before, len(m.Session().Messages))
+	}
+	if !strings.Contains(detail, "连不上") || !strings.Contains(detail, "下一轮再试") {
+		t.Errorf("文案应说清是连不上、且下一轮再试：%s", detail)
+	}
+	lines := traceLines(t, dir)
+	if len(lines) != 2 {
+		t.Fatalf("每次尝试都要落埋点（含报错的），实际 %d 行：%v", len(lines), lines)
+	}
+	for _, l := range lines {
+		if !strings.Contains(l, `"outcome":"transport"`) || !strings.Contains(l, "connection refused") {
+			t.Errorf("埋点要记出传输错误与原因：%s", l)
+		}
+		if strings.Contains(l, "thinking_off") {
+			t.Errorf("请求都失败了，没有响应可记 thinking_off：%s", l)
+		}
+	}
+}
+
+// 客户端不支持关思考（没实现 NoThinkStreamer）时，埋点必须记 false ——
+// 记 true 就是"以为关了其实没关"，这正是小K 的 M8（他变异这条时全绿）。
+func TestCompressTraceRecordsThinkingOffFalseWithoutSupport(t *testing.T) {
+	dir := t.TempDir()
+	client := &stubCompressClient{texts: []string{"不支持关思考也出了正文"}}
+	m := newPlainManager(dir, client)
+	addNoise(m, 8)
+	if _, ok := m.CompressNow(); !ok {
+		t.Fatalf("应当压缩成功")
+	}
+	lines := traceLines(t, dir)
+	if len(lines) != 1 {
+		t.Fatalf("一次成功应有一行埋点：%v", lines)
+	}
+	if !strings.Contains(lines[0], `"outcome":"ok"`) || !strings.Contains(lines[0], `"thinking_off":false`) {
+		t.Errorf("这个客户端不支持关思考，埋点不能记 true：%s", lines[0])
+	}
+}
+
+// 裁无可裁（hard_trunc_chars 比整个会话还宽）：不改会话、不加占位摘要。
+// 以前这里会追加一条 Count=0 的占位，把 keep_summaries 的格子换成"啥也没裁"的条目。
+func TestCompressNowNoRoomChangesNothing(t *testing.T) {
+	dir := t.TempDir()
+	client := &stubCompressClient{err: &llm.IdleTimeoutError{IdleMS: 1, Cause: context.DeadlineExceeded}}
+	m := NewManager(client, Cfg{
+		MaxTokens: 100000, KeepRecentChars: 200, HardTruncChars: 10_000_000,
+		CharsPerToken: 1, KeepSummaries: 5, SummaryMaxChars: 30000,
+	}, "系统提示", dir)
+	addNoise(m, 8)
+	before, beforeSums := len(m.Session().Messages), len(m.Session().Summaries)
+	detail, ok := m.CompressNow()
+	if ok {
+		t.Errorf("什么都没裁，不该报改动：%s", detail)
+	}
+	if len(m.Session().Messages) != before {
+		t.Errorf("裁无可裁却改了会话：%d → %d", before, len(m.Session().Messages))
+	}
+	if len(m.Session().Summaries) != beforeSums {
+		t.Errorf("裁无可裁却往摘要窗加了占位：%d → %d", beforeSums, len(m.Session().Summaries))
+	}
+	if !strings.Contains(detail, "裁无可裁") {
+		t.Errorf("文案应说清是裁无可裁：%s", detail)
+	}
+	lines := traceLines(t, dir)
+	if len(lines) != 3 {
+		t.Fatalf("三次无正文都要记：%d 行", len(lines))
 	}
 }

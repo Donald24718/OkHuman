@@ -18,6 +18,7 @@ package context
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"okhuman/internal/textutil"
 	"os"
@@ -419,11 +420,16 @@ func (m *Manager) doCompress(batch []types.RawEntry) compressOutcome {
 	m.mu.Unlock()
 
 	const scope = "history"
-	const maxAttempts = 3
+	// 两类失败必须分开（2026-12-13 小K 指出我把旧契约合并错了）：
+	//   没有正文（空输出 / 空闲超时）= 主人定的"3 次都拿不到正文"→ 硬截断；
+	//   传输失败（连不上 / 被 /stop 取消）= 模型根本没被问到，动会话是错的动作 ——
+	//   旧契约就是"这类不改会话，下一轮再试"，重试一次只为盖掉瞬时抖动。
+	const maxNoText, maxTransport = 3, 2
 	var res *CompressResult
+	var noText, transport int
 	// attempt 在循环外声明：成功那一轮的轮号要写进埋点（第 1 成就写 1，第 3 成才写 3）。
 	attempt := 0
-	for attempt = 1; attempt <= maxAttempts; attempt++ {
+	for attempt = 1; ; attempt++ {
 		var callErr error
 		res, callErr = CompressOnce(m.runContext(), m.llmLocked(), transcript, CompressOpts{
 			Instruction: instruction,
@@ -438,18 +444,45 @@ func (m *Manager) doCompress(batch []types.RawEntry) compressOutcome {
 		if callErr != nil {
 			why = callErr.Error()
 		}
-		traceErr := m.writeCompressTrace(attempt, "no_text", sessionNo, len(batch), transcriptChars, res, callErr)
-		if attempt == maxAttempts {
-			m.mu.Lock()
-			m.hardTruncateLocked(recordPath)
-			m.mu.Unlock()
-			note := fmt.Sprintf("连续 %d 次没有正文（最后一次：%s）：已放弃 LLM 压缩，改为硬截断（没有生成总结）", maxAttempts, why)
+		kind := "no_text"
+		if m.runContext().Err() != nil {
+			kind = "cancelled"
+		} else if callErr != nil && !isIdleTimeout(callErr) {
+			kind = "transport"
+		}
+		traceErr := m.writeCompressTrace(attempt, kind, sessionNo, len(batch), transcriptChars, res, callErr)
+		addTraceErr := func(note string) string {
 			if traceErr != nil {
 				note += "；埋点写入失败：" + traceErr.Error()
 			}
-			return compressOutcome{keepWin: keepWin, Changed: true, Note: note}
+			return note
 		}
-		m.emit(scope, fmt.Sprintf("压缩第 %d/%d 次没有正文（%s），重试", attempt, maxAttempts, why), "", false, beforeChars, nil)
+		switch kind {
+		case "cancelled":
+			// /stop、/reset 或上一轮已收：这一轮不该再动任何东西。
+			return compressOutcome{keepWin: keepWin, Note: addTraceErr(
+				"本轮已被停止/取消：压缩中止，会话未改动")}
+		case "transport":
+			transport++
+			if transport >= maxTransport {
+				return compressOutcome{keepWin: keepWin, Note: addTraceErr(fmt.Sprintf(
+					"压缩请求 %d 次都连不上（%s）：会话未改动，下一轮再试", transport, why))}
+			}
+		default:
+			noText++
+			if noText >= maxNoText {
+				m.mu.Lock()
+				changed := m.hardTruncateLocked(recordPath)
+				m.mu.Unlock()
+				note := fmt.Sprintf("连续 %d 次没有正文（最后一次：%s）：已放弃 LLM 压缩，改为硬截断（没有生成总结）", maxNoText, why)
+				if !changed {
+					// 数字在压缩事件里（那条带会话条数与字符数），这里不重复取快照
+					note = fmt.Sprintf("连续 %d 次没有正文，但按 context.hard_trunc_chars 已裁无可裁：会话与摘要窗都未改动", maxNoText)
+				}
+				return compressOutcome{keepWin: keepWin, Changed: changed, Summarized: false, Note: addTraceErr(note)}
+			}
+		}
+		m.emit(scope, fmt.Sprintf("压缩第 %d 次未拿到正文（%s，%s）：重试", attempt, kind, why), "", false, beforeChars, nil)
 	}
 	m.mu.Lock()
 	if len(batch) == 0 || len(batch) > len(m.session.Messages) {
@@ -627,10 +660,20 @@ func (m *Manager) CompressNow() (string, bool) {
 	return detail, true
 }
 
-// hardTruncateLocked 硬截断（持锁）：压缩 3 次重试都没有正文（报错/超时/空输出同一条判据）→
+// isIdleTimeout 这条错误是不是"模型在窗口里没出声"（llm 自己的哨兵）。只有这一类连同
+// 空输出算"没有正文"；连不上、被取消都不算 —— 那是没问到，不是没答。
+func isIdleTimeout(err error) bool {
+	var idle *llm.IdleTimeoutError
+	return errors.As(err, &idle)
+}
+
+// hardTruncateLocked 硬截断（持锁）：压缩 3 次重试都没有正文（空输出 / 空闲超时）→
 // 放弃 LLM 压缩，直接保留最近 hard_trunc_chars 字符预算内的原文，其余丢弃
 // （完整内容已在 session-records/ 落盘，数据不丢）。summary 置为记录文件路径引用。
-func (m *Manager) hardTruncateLocked(recordPath string) {
+// 返回值 = 有没有真的改动会话。裁不动（hard_trunc_chars 比整个会话还宽）时返回 false：
+// 那种情况以前也会追加一条占位摘要，等于把 keep_summaries 的格子换成一条"啥也没裁"的
+// 条目，把真摘要挤出去（2026-12-13 小K 的 D2）。
+func (m *Manager) hardTruncateLocked(recordPath string) bool {
 	before := sessionChars(m.session, m.est)
 	n := len(m.session.Messages)
 	keep := 1
@@ -646,9 +689,12 @@ func (m *Manager) hardTruncateLocked(recordPath string) {
 		acc += c
 		keep++
 	}
-	if n > 0 {
-		m.session.Messages = m.session.Messages[n-keep:]
+	if n-keep <= 0 {
+		m.emitLocked("history", fmt.Sprintf("压缩无正文可退，但按 context.hard_trunc_chars=%d 已裁无可裁（会话 %d 条 / %d 字符）：会话与摘要窗都未改动",
+			m.cfg.HardTruncChars, n, sessionChars(m.session, m.est)), "", false, before, nil)
+		return false
 	}
+	m.session.Messages = m.session.Messages[n-keep:]
 	ref := "[完整会话原文已存档：" + recordPath + " —— 上下文压缩失败已硬截断，需要被截掉的细节时用 bash cat/grep 抓回]"
 	if recordPath == "" {
 		ref = "[完整会话原文已存档 —— 上下文压缩失败已硬截断，需要被截掉的细节时用 bash 抓回]"
@@ -663,6 +709,7 @@ func (m *Manager) hardTruncateLocked(recordPath string) {
 	m.session.Messages = withoutStateEntries(m.session.Messages) // 同上：留下的状态项会与快照重复
 	m.refreshStateSnapshotLocked()                               // 硬截断同样裁掉了状态项：按注册表补回快照
 	m.emitLocked("history", fmt.Sprintf("压缩 3 次均无正文 → 硬截断保留最近 %d 字符（丢弃 %d 条，完整记录 %s）", acc, n-keep, recordPath), ref, false, before, nil)
+	return true
 }
 
 // recordTsLocked 当前 UTC 毫秒精度时间戳（总结/存档文件名同名基座配对用，持锁调用）

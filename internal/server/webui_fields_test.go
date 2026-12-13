@@ -7,6 +7,7 @@ package server
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"sort"
 	"strings"
@@ -52,6 +53,44 @@ func TestWebUICompressEventFields(t *testing.T) {
 	}
 	if used < 5 {
 		t.Fatalf("只核到 %d 个前端字段引用，多半是那段渲染变了", used)
+	}
+}
+
+// TestWebUIStatusCompressCard /status 的 "compress" 字段（CompressLogEntry）也是前端在读的。
+// 小K 2026-12-13 就是在这里抓到的：卡片读 e.rounds / e.forced，而这两个键早在 11-30 之后
+// 就没再发过 —— 上面那条 SSE 守卫看不见这张卡片。
+func TestWebUIStatusCompressCard(t *testing.T) {
+	sent := map[string]bool{}
+	rt := reflect.TypeOf(CompressLogEntry{})
+	for i := 0; i < rt.NumField(); i++ {
+		tag := strings.Split(rt.Field(i).Tag.Get("json"), ",")[0]
+		if tag != "" && tag != "-" {
+			sent[tag] = true
+		}
+	}
+	if len(sent) < 5 {
+		t.Fatalf("CompressLogEntry 只取到 %d 个 json 键，取法失效了", len(sent))
+	}
+	html := readSource(t, filepath.Join(projectRoot(t), "webui", "index.html"))
+	i := strings.Index(html, `$("stCompress").innerHTML`)
+	if i < 0 {
+		t.Fatalf("找不到压缩历史卡片：前端改结构了，这个守卫要跟着改")
+	}
+	j := strings.Index(html[i:], `$("stDoom")`)
+	if j < 0 {
+		j = len(html) - i
+	}
+	block := html[i : i+j]
+	used := 0
+	for _, m := range regexp.MustCompile(`\be\.([a-z_][a-z_0-9]*)`).FindAllStringSubmatch(block, -1) {
+		used++
+		if !sent[m[1]] {
+			t.Errorf("卡片读了 /status 压缩记录里没有的键：e.%s（只有这些：%s）",
+				m[1], strings.Join(keysOf(sent), " "))
+		}
+	}
+	if used < 5 {
+		t.Fatalf("只核到 %d 个字段引用，多半是卡片变了", used)
 	}
 }
 
