@@ -438,7 +438,6 @@ func (m *Manager) doCompress(batch []types.RawEntry) (out compressOutcome) {
 	//   被 /stop 取消、连不上引擎 = 模型根本没被问到 → 立刻停，会话与摘要窗都不动。
 	//   这两种都不重试（第六轮按主人"别为罕见情况加代码"把"传输重试一次"删了）：自动路径
 	//   下一条消息本来就会再来一次，手动路径把原因说清就够。
-	const maxNoText = maxNoTextAttempts
 	var res *CompressResult
 	var noText int
 	// attempt 在循环外声明：成功那一轮的轮号要写进埋点（第 1 成就写 1，第 3 成才写 3）。
@@ -478,14 +477,14 @@ func (m *Manager) doCompress(batch []types.RawEntry) (out compressOutcome) {
 			return out
 		default:
 			noText++
-			if noText >= maxNoText {
+			if noText >= maxNoTextAttempts {
 				m.mu.Lock()
 				changed := m.hardTruncateLocked(recordPath, keepWin)
 				m.mu.Unlock()
-				note := fmt.Sprintf("连续 %d 次没有正文（最后一次：%s）：已放弃 LLM 压缩，改为硬截断（没有生成总结）", maxNoText, why)
+				note := fmt.Sprintf("连续 %d 次没有正文（最后一次：%s）：已放弃 LLM 压缩，改为硬截断（没有生成总结）", maxNoTextAttempts, why)
 				if !changed {
 					// 数字在压缩事件里（那条带会话条数与字符数），这里不重复取快照
-					note = fmt.Sprintf("连续 %d 次没有正文，但按 context.hard_trunc_chars 已裁无可裁：会话与摘要窗都未改动", maxNoText)
+					note = fmt.Sprintf("连续 %d 次没有正文，但按 context.hard_trunc_chars 已裁无可裁：会话与摘要窗都未改动", maxNoTextAttempts)
 				}
 				if changed {
 					// Z-2/Z-3：会话被裁短了，盘上得跟上（SyncState 那条路径是先落盘后压缩，
