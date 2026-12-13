@@ -486,7 +486,7 @@ func (m *Manager) doCompress(batch []types.RawEntry) (out compressOutcome) {
 				note := fmt.Sprintf("连续 %d 次没有正文（最后一次：%s）：已放弃 LLM 压缩，改为硬截断（没有生成总结）", maxNoTextAttempts, why)
 				if !changed {
 					// 数字在压缩事件里（那条带会话条数与字符数），这里不重复取快照
-					note = fmt.Sprintf("连续 %d 次没有正文，但按 context.hard_trunc_chars 已裁无可裁：会话与摘要窗都未改动", maxNoTextAttempts)
+					note = fmt.Sprintf("连续 %d 次没有正文（最后一次：%s），但按 context.hard_trunc_chars 已裁无可裁：会话与摘要窗都未改动", maxNoTextAttempts, why)
 				}
 				if changed {
 					// Z-2/Z-3：会话被裁短了，盘上得跟上（SyncState 那条路径是先落盘后压缩，
@@ -539,7 +539,7 @@ func (m *Manager) doCompress(batch []types.RawEntry) (out compressOutcome) {
 	// 总结正文落盘 session-summaries/（与 records 存档同名基座配对）；写失败不阻断压缩
 	var summaryPath string
 	// 每轮先复位再尝试：只在出错时赋值的话，任何一次历史写失败会一直挂在
-	// CompressNow 的 detail 上（对照 lastRecordErr 每轮必赋值）。2026-11-13 小影指出。
+	// 后面每一次 CompressNow 的 detail 上（2026-11-13 小影 指出的正是这个粘滞）。
 	out.summaryErr = nil
 	if recErr == nil {
 		var sumErr error
@@ -568,12 +568,7 @@ func (m *Manager) doCompress(batch []types.RawEntry) (out compressOutcome) {
 		detail += "，总结文本已落盘"
 	}
 	for _, d := range dropped {
-		// 没有 Count（11-30 版落的盘里没这个键）就不写这段：写"未裁任何消息"对那些真摘要
-		// 是假话（2026-12-13 小K 中危 1）。口径与注入头 RenderSummary、前端一致。
-		cover := ""
-		if d.Count > 0 {
-			cover = fmt.Sprintf("覆盖 %d 条、", d.Count)
-		}
+		cover := coverPhrase(d.Count, "覆盖 %d 条、")
 		detail += fmt.Sprintf("\n丢弃最旧一条（超出窗口）：%s%d 字符，文本 %s，原文 %s",
 			cover, d.OrigChars, d.SummaryFile, d.RecordFile)
 	}
@@ -835,13 +830,7 @@ func (m *Manager) writeSessionRecordLocked(ts, reason string) (string, error) {
 	var lines []string
 	lines = append(lines, fmt.Sprintf("# 会话完整记录 会话号=%d 生成=%s 触发=%s（单实例：agent 由落盘目录 okhuman-<port>/ 标识）", m.sessionNo, iso, reason))
 	for i, sm := range m.session.Summaries {
-		// Count 为 0 就没有这个信息（11-30 版落的盘没这个键；硬截断的占位也不填）。
-		// 与注入头/前端同一口径：缺就不写这段，别写"未裁任何消息"这种对真摘要的假话
-		// （2026-12-13 小K 中危 1；原先这句是照小和 L-4 写的，方向对、措辞是断言式的）。
-		cover := ""
-		if sm.Count > 0 {
-			cover = fmt.Sprintf("覆盖 %d 条，", sm.Count)
-		}
+		cover := coverPhrase(sm.Count, "覆盖 %d 条，")
 		lines = append(lines, "", fmt.Sprintf("## 历史总结 %d/%d（%s生成于 %s，硬截断=%v）",
 			i+1, len(m.session.Summaries), cover,
 			time.UnixMilli(sm.CreatedAt).UTC().Format("2006-01-02 15:04 UTC"), sm.Truncated), "", sm.Content, "")

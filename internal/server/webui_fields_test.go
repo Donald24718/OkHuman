@@ -142,21 +142,24 @@ func TestWebUISummaryFields(t *testing.T) {
 		if i < 0 {
 			t.Fatalf("%s：找不到后端处理函数，这个守卫要跟着改", c.what)
 		}
-		next := strings.Index(chatSrc[i+1:], "\nfunc ")
-		if next < 0 {
-			next = len(chatSrc) - i - 1
+		next := len(chatSrc) - i - 1 // 处理函数体的终点（/history 面按它取键）
+		if k := strings.Index(chatSrc[i+1:], "\nfunc "); k >= 0 {
+			next = k
 		}
 		sent := map[string]bool{}
-		for _, m := range regexp.MustCompile(`"([a-z_][a-z_0-9]*)"\s*:`).FindAllStringSubmatch(chatSrc[i:i+next], -1) {
-			sent[m[1]] = true
-		}
 		if strings.HasPrefix(c.what, "/status") {
-			// /status 的 context.summaries 不在这里拼，是 ctxmgr.ContextStatsOf 产的 []SummaryStat
+			// /status 的 context.summaries 不在 handleStatus 里拼，是 ctxmgr.ContextStatsOf 产的
+			// []SummaryStat：这一面只认它的 json tag。把整个函数体的 "key": 都算进来会让守卫变松
+			// ——小K 2026-12-13 变异 M5：把 SummaryStat 的 chars 改名，因为 raw_tail 也发 chars，全绿。
 			rt := reflect.TypeOf(ctxmgr.SummaryStat{})
 			for k := 0; k < rt.NumField(); k++ {
 				if tag := strings.Split(rt.Field(k).Tag.Get("json"), ",")[0]; tag != "" {
 					sent[tag] = true
 				}
+			}
+		} else {
+			for _, m := range regexp.MustCompile(`"([a-z_][a-z_0-9]*)"\s*:`).FindAllStringSubmatch(chatSrc[i:i+next], -1) {
+				sent[m[1]] = true
 			}
 		}
 		if len(sent) < 5 {

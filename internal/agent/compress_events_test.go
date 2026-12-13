@@ -66,3 +66,43 @@ func contains(xs []string, want string) bool {
 	}
 	return false
 }
+
+// /stop 能不能打断手动压缩：小鲸 2026-12-13 第六轮读代码判"打不断"（说 Stop 只取消 run
+// 的两个 cancel，手动压缩期间都是 nil）。实际 CompressNowWithEvents 自己登记 runCancel 并
+// SetRunSignal，Stop() 取消的就是它。读代码会走眼，这条接线就用测试钉住。
+type stalledClient struct{ entered chan struct{} }
+
+func (c stalledClient) CompleteStream(ctx context.Context, _ []types.Message, _ []types.ToolSpec,
+	_ func(types.Delta), _ int) (*types.Response, error) {
+	c.entered <- struct{}{} // 告诉测试：压缩请求已经在飞
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestStopInterruptsManualCompress(t *testing.T) {
+	entered := make(chan struct{}, 1)
+	cm := ctxmgr.NewManager(stalledClient{entered}, ctxmgr.Cfg{
+		MaxTokens: 100000, KeepRecentChars: 200, HardTruncChars: 200,
+		CharsPerToken: 1, KeepSummaries: 5, SummaryMaxChars: 30000,
+	}, "系统提示", t.TempDir())
+	for i := 0; i < 8; i++ {
+		cm.AddMessage(&types.RawEntry{Role: "user", Content: strings.Repeat("记录内容", 60)})
+	}
+	before := len(cm.Session().Messages)
+	a := New(stalledClient{entered}, "系统提示", cm)
+	go func() { <-entered; a.Stop() }()
+
+	detail, ok := a.CompressNowWithEvents(nil)
+	if ok {
+		t.Errorf("被 /stop 打断的压缩不该报成功：%s", detail)
+	}
+	if !strings.Contains(detail, "停止") && !strings.Contains(detail, "取消") {
+		t.Errorf("文案应说实话：是被停止打断了，%s", detail)
+	}
+	if after := len(cm.Session().Messages); after != before {
+		t.Errorf("打断压缩不许动会话：%d → %d", before, after)
+	}
+	if n := len(cm.Session().Summaries); n != 0 {
+		t.Errorf("被打断的压缩留下了 %d 条总结（占位也算）", n)
+	}
+}

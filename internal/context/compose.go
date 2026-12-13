@@ -29,6 +29,17 @@ import (
 // SummaryMarker 历史总结消息的 role:user 前缀（/history 与压缩存档共用识别）
 const SummaryMarker = "[历史总结]"
 
+// coverPhrase 摘要条目里"覆盖 N 条"那一段。Count 为 0 就是没有这个数字（11-30 版落的盘
+// 没这个键；硬截断的占位条目也不填），此时整段不写 —— 写"未裁任何消息"对那些真摘要是
+// 假话（2026-12-13 小K 中危 1）。三个读者（注入头 / 压缩事件 / 会话存档）都走这里，
+// 标点与前后缀由调用方给（各处句子不同），判断只此一处。
+func coverPhrase(count int, format string) string {
+	if count <= 0 {
+		return ""
+	}
+	return fmt.Sprintf(format, count)
+}
+
 // RenderSummary 把一条总结渲染成注入上下文的 user 消息：
 // 表头（第几条/覆盖条数/时间）→ 硬截断提醒（若有，放在正文之前，模型先读到）
 // → 正文 → 两条原文指针（总结文本 + 被压掉的完整存档）。
@@ -36,11 +47,7 @@ const SummaryMarker = "[历史总结]"
 // 指针永不截断 —— 截断了更要去读原文。
 func RenderSummary(idx, total int, sm types.SummaryEntry) string {
 	var b []string
-	// 覆盖条数：旧数据（seq 时代落的盘）没有这个信息，就不写这一段 —— 写个 0 是假话。
-	cover := ""
-	if sm.Count > 0 {
-		cover = fmt.Sprintf(" · 覆盖 %d 条", sm.Count)
-	}
+	cover := coverPhrase(sm.Count, " · 覆盖 %d 条")
 	b = append(b, fmt.Sprintf("%s %d/%d%s · 生成于 %s",
 		SummaryMarker, idx+1, total, cover,
 		time.UnixMilli(sm.CreatedAt).UTC().Format("2006-01-02 15:04 UTC")))

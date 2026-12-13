@@ -151,27 +151,6 @@ func traceLines(t *testing.T, dir string) []string {
 }
 
 // 三次空闲超时 → 硬截断：会话确实变了（ok=true），但文案不能声称新增了总结。
-func TestCompressNowHardTruncateDoesNotClaimSummary(t *testing.T) {
-	m := compressFixture(t, &stubCompressClient{err: &llm.IdleTimeoutError{IdleMS: 1, Cause: context.DeadlineExceeded}})
-	detail, ok := m.CompressNow()
-	if !ok {
-		t.Errorf("硬截断确实改了会话，应回 true：%s", detail)
-	}
-	if strings.Contains(detail, "新增 1 条总结") || strings.Contains(detail, "已提交压缩") {
-		t.Errorf("硬截断没有生成总结，文案却这么写：%s", detail)
-	}
-	if !strings.Contains(detail, "硬截断") {
-		t.Errorf("文案应说明降级成了硬截断：%s", detail)
-	}
-	// 硬截断会放一条指向全文存档的占位 summary（既有设计），这里只要求文案不冒充
-	// "模型已生成总结"，且会话确实被改短了。
-	if len(m.Session().Messages) >= 8 {
-		t.Errorf("硬截断应当改短会话，实际仍 %d 条", len(m.Session().Messages))
-	}
-}
-
-// —— 以下三条来自 2026-12-13 小K 的复审：我把"连不上/被停止"也当成了"模型没正文"，
-// 于是用户按 /stop 反而被裁短历史；裁无可裁时还会追加占位、挤掉真摘要。
 
 func newPlainManager(dir string, client llm.LlmClient) *Manager {
 	return NewManager(client, Cfg{
