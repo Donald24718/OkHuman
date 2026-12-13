@@ -627,7 +627,7 @@ func (m *Manager) CompressNow() (string, bool) {
 	return detail, true
 }
 
-// hardTruncateLocked 硬截断（持锁）：压缩 3 次重试均空闲超时 →
+// hardTruncateLocked 硬截断（持锁）：压缩 3 次重试都没有正文（报错/超时/空输出同一条判据）→
 // 放弃 LLM 压缩，直接保留最近 hard_trunc_chars 字符预算内的原文，其余丢弃
 // （完整内容已在 session-records/ 落盘，数据不丢）。summary 置为记录文件路径引用。
 func (m *Manager) hardTruncateLocked(recordPath string) {
@@ -662,7 +662,7 @@ func (m *Manager) hardTruncateLocked(recordPath string) {
 	}
 	m.session.Messages = withoutStateEntries(m.session.Messages) // 同上：留下的状态项会与快照重复
 	m.refreshStateSnapshotLocked()                               // 硬截断同样裁掉了状态项：按注册表补回快照
-	m.emitLocked("history", fmt.Sprintf("压缩 3 次均无响应 → 硬截断保留最近 %d 字符（丢弃 %d 条，完整记录 %s）", acc, n-keep, recordPath), ref, false, before, nil)
+	m.emitLocked("history", fmt.Sprintf("压缩 3 次均无正文 → 硬截断保留最近 %d 字符（丢弃 %d 条，完整记录 %s）", acc, n-keep, recordPath), ref, false, before, nil)
 }
 
 // recordTsLocked 当前 UTC 毫秒精度时间戳（总结/存档文件名同名基座配对用，持锁调用）

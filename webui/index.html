@@ -957,7 +957,7 @@ function handleChatEvent(type, data) {
       break;
     case "compress": {
       compressLiveEnd(data.scope);
-      const badge = `${fmtBytes(data.before_chars)} → ${fmtBytes(data.after_chars)}${data.truncated ? " · ⚠正文超上限已硬截断" : ""}`;
+      const badge = data.text ? `${fmtBytes(data.before_chars)} → ${fmtBytes(data.after_chars)}${data.truncated ? " · ⚠正文超上限已硬截断" : ""}` : ""; // 没正文的事件（重试/降级）只有那行 detail，不画"→ 0B"
       let body = "";
       if (data.thinking) body += `【压缩轮思考】\n${data.thinking}\n\n`;
       if (data.text) body += `【压缩后内容】\n${data.text}`;

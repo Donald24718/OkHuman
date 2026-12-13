@@ -137,7 +137,7 @@ func TestSummaryFilePairing(t *testing.T) {
 			joined += types.AsString(msg.Content) + "\n"
 		}
 	}
-	suffix := fmt.Sprintf("/%d ·", len(sess.Summaries)) // 表头形如 "[历史总结] 2/2 · 覆盖 seq …"
+	suffix := fmt.Sprintf("/%d ·", len(sess.Summaries)) // 表头形如 "[历史总结] 2/2 · 覆盖 N 条 · 生成于 …"
 	for _, want := range []string{"[本条覆盖的完整原文已存档：" + recPath, "[本条总结文本：" + sumPath, SummaryMarker + " ", suffix} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("注入的总结消息缺少 %q\n%s", want, joined)
