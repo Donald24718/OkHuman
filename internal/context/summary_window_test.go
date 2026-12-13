@@ -97,6 +97,16 @@ func TestSummaryWindowDrop(t *testing.T) {
 	if len(produced) < 3 {
 		t.Fatalf("事件里没有足够的总结正文：%d", len(produced))
 	}
+	// 自检：各次正文必须互不相同，否则这条就没有牙（下面比的是"最后产出的两条"，全都一样
+	// 时窗口方向做反也照样通过）。2026-12-13 小K 的 N9b：把测试桩改回"恒取第一个步骤"
+	// 全仓不红，就是这里没守住。
+	seen := map[string]bool{}
+	for _, p := range produced {
+		seen[p] = true
+	}
+	if len(seen) < 3 {
+		t.Fatalf("各次压缩产出只有 %d 种正文：测试桩没有按顺序出步骤，本测试失去牙", len(seen))
+	}
 	want := produced[len(produced)-2:]
 	for i := range want {
 		if sess.Summaries[i].Content != want[i] {
