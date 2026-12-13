@@ -120,20 +120,18 @@ func stateItemText(path, what, body string) string {
 	return fmt.Sprintf("%s %s · %s\n%s\n", StateMarker, what, path, body)
 }
 
-// appendStateItemLocked 往消息流末尾追加一条状态注入项（持锁调用）：与 AddMessage
-// 同一条路（seq 递增），落盘由调用方在出锁后 emitPersist，压缩由 SyncState 自己决定。
+// appendStateItemLocked 往消息流末尾追加一条状态注入项（持锁调用）：落盘由调用方在
+// 出锁后 emitPersist，压缩由 SyncState 自己决定。
 func (m *Manager) appendStateItemLocked(path, what, body string) {
-	m.seq++
-	m.session.Messages = append(m.session.Messages, types.RawEntry{Role: "user", Content: stateItemText(path, what, body), Seq: m.seq})
+	m.session.Messages = append(m.session.Messages, types.RawEntry{Role: "user", Content: stateItemText(path, what, body)})
 }
 
 // StateInfo 状态层查看结果的对外形状（工具 list / GET /state 共用）。
 // Chars 每次按磁盘当前内容现算，不缓存——注册表里存哈希就够，字符数缓存会撒谎。
 type StateInfo struct {
-	Path     string `json:"path"`
-	Chars    int    `json:"chars"`
-	Missing  bool   `json:"missing,omitempty"`
-	AddedSeq int    `json:"added_seq,omitempty"`
+	Path    string `json:"path"`
+	Chars   int    `json:"chars"`
+	Missing bool   `json:"missing,omitempty"`
 }
 
 // StateLimits 两个上限（0 走内置默认；NormalizeCfg 已填过默认值，这里只兜"手工
@@ -157,7 +155,7 @@ func (m *Manager) StateList() []StateInfo {
 	m.mu.Unlock()
 	out := make([]StateInfo, 0, len(refs))
 	for _, r := range refs {
-		info := StateInfo{Path: r.Path, AddedSeq: r.AddedSeq}
+		info := StateInfo{Path: r.Path}
 		if b, err := os.ReadFile(r.Path); err != nil {
 			info.Missing = true
 		} else {
@@ -207,11 +205,7 @@ func (m *Manager) StateAdd(path string) (string, error) {
 		m.mu.Unlock()
 		return "", fmt.Errorf("状态层最多同时注入 %d 个文件（context.state_max_files），当前已满：先 remove 掉不要的再加", maxFiles)
 	}
-	// 这里不 m.seq++：注册不产生消息，消费一个 seq 就破掉"seq 与消息一一对应"这个前提，
-	// batchSeqRange 推出来的区间、总结头、/history、/status 全偏移，且偏移跨压缩、跨重启
-	// 永久累积（30ac0db 修过同类错，别让新代码再犯；小黑 F1）。AddedSeq 只是"注册时最近
-	// 一条消息的 seq"，给人看用来对时刻，不参与任何计算。
-	m.session.StateRefs = append(m.session.StateRefs, types.StateRef{Path: path, AddedSeq: m.seq})
+	m.session.StateRefs = append(m.session.StateRefs, types.StateRef{Path: path})
 	m.mu.Unlock()
 	m.emitPersist()
 	return fmt.Sprintf("已注册进状态层：%s（%d 字符，在册 %d/%d）。正文会在下一次 LLM 请求前作为状态项进上下文；要看内容现在直接用 bash cat。",

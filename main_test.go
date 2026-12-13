@@ -23,23 +23,23 @@ func TestPersistSaveGuardSessionNo(t *testing.T) {
 	st := &types.SessionState{Messages: []types.RawEntry{{Role: "user", Content: "旧会话内容"}}}
 
 	save := newPersistSave(p, func() int { return cur }, 5, logf)
-	save(st, 7)
+	save(st)
 	snap, err := persist.LoadSessionFile(dir)
 	if err != nil || snap == nil {
 		t.Fatalf("会话号一致时应落盘：err=%v snap=%v", err, snap)
 	}
-	if snap.No != 5 || snap.Seq != 7 {
-		t.Errorf("落盘内容不对：no=%d seq=%d", snap.No, snap.Seq)
+	if snap.No != 5 {
+		t.Errorf("落盘内容不对：no=%d", snap.No)
 	}
 
 	// /reset 后：全局会话号前进，旧监听器的迟到写入必须被丢弃、不得覆盖新会话
 	cur = 6
-	save(st, 8)
+	save(st)
 	if len(logs) == 0 || !strings.Contains(logs[len(logs)-1], "丢弃迟到的会话写入") {
 		t.Errorf("应记一行丢弃日志，实际 logs=%v", logs)
 	}
 	snap, _ = persist.LoadSessionFile(dir)
-	if snap == nil || snap.Seq != 7 {
+	if snap == nil || snap.No != 5 {
 		t.Errorf("迟到写入覆盖了新会话状态：snap=%+v", snap)
 	}
 }

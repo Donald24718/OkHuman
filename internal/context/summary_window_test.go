@@ -1,6 +1,8 @@
 package context
 
 import (
+	"fmt"
+
 	"okhuman/internal/textutil"
 	"strings"
 	"testing"
@@ -68,7 +70,12 @@ func TestSummaryHardTruncate(t *testing.T) {
 // 且顺序是旧→新（丢弃最旧的，不做任何合并）。
 func TestSummaryWindowDrop(t *testing.T) {
 	var evs []CompressEvent
-	m := newWindowManager(t, []llm.FakeStep{{Type: "compress", Scope: "history", Text: "（假压缩总结）"}}, 2, 30000)
+	// 每次压缩给不同的正文：窗口里留下的必须是**最后**产出的那几条，这才测得出顺序。
+	var steps []llm.FakeStep
+	for i := 1; i <= 8; i++ {
+		steps = append(steps, llm.FakeStep{Type: "compress", Scope: "history", Text: fmt.Sprintf("总结 S%d", i)})
+	}
+	m := newWindowManager(t, steps, 2, 30000)
 	m.AddCompressListener(func(e CompressEvent) { evs = append(evs, e) })
 	addLong(m, 12)
 	sess := m.Session()
@@ -81,8 +88,21 @@ func TestSummaryWindowDrop(t *testing.T) {
 	if len(sess.Summaries) != 2 {
 		t.Fatalf("应保留 2 条，实得 %d", len(sess.Summaries))
 	}
-	if sess.Summaries[0].SeqTo >= sess.Summaries[1].SeqTo {
-		t.Fatalf("窗口顺序应为旧→新：%+v %+v", sess.Summaries[0], sess.Summaries[1])
+	var produced []string
+	for _, e := range evs {
+		if e.Text != "" {
+			produced = append(produced, e.Text)
+		}
+	}
+	if len(produced) < 3 {
+		t.Fatalf("事件里没有足够的总结正文：%d", len(produced))
+	}
+	want := produced[len(produced)-2:]
+	for i := range want {
+		if sess.Summaries[i].Content != want[i] {
+			t.Fatalf("窗口必须留下最后产出的两条（旧→新）：应含 %q，实际 %q / %q",
+				want, sess.Summaries[0].Content, sess.Summaries[1].Content)
+		}
 	}
 	droppedSeen := false
 	for _, e := range evs {

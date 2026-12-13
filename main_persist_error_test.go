@@ -27,7 +27,7 @@ func TestPersistSaveFailureIsLogged(t *testing.T) {
 	t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
 
 	save := newPersistSave(p, func() int { return 7 }, 7, logf)
-	save(&types.SessionState{Messages: []types.RawEntry{{Role: "user", Content: "x"}}}, 1)
+	save(&types.SessionState{Messages: []types.RawEntry{{Role: "user", Content: "x"}}})
 
 	if len(logged) == 0 || !strings.Contains(logged[0], "会话快照写入失败") {
 		t.Fatalf("写失败没有留痕：%v", logged)

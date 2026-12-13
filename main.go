@@ -202,7 +202,6 @@ func main() {
 	if sessSnap != nil {
 		a.SessionNo.Store(int32(sessSnap.No))
 		a.CM().Restore(sessSnap.State)
-		a.CM().SetSeq(sessSnap.Seq)
 		// 2026-09-25 修：cm 会话号也同步为落盘值。此前重启续接后压缩存档误标
 		// ctx-1（建 CM 时的默认号，与磁盘上的真实会话号脱节，如 #4 会话出 ctx-1）
 		a.CM().SetSessionNo(int(sessSnap.No))
@@ -245,7 +244,7 @@ func main() {
 			// （会话号回退 + 旧消息"复活"）。
 			a.CM().AddPersistListener(newPersistSave(p,
 				func() int { return int(a.SessionNo.Load()) }, int(a.SessionNo.Load()), log))
-			if err := p.SaveSession(&persist.Snapshot{No: int(a.SessionNo.Load()), Seq: a.CM().GetSeq(), State: a.CM().Session()}); err != nil {
+			if err := p.SaveSession(&persist.Snapshot{No: int(a.SessionNo.Load()), State: a.CM().Session()}); err != nil {
 				p.Log("[persist] 会话快照写入失败（下一次变更会再试）：" + err.Error())
 			}
 			log(fmt.Sprintf("[OkHuman] 会话已重置 #%d，落盘监听已重挂（空会话已落盘）", int(a.SessionNo.Load())))
@@ -306,13 +305,13 @@ var cfgSaveMu sync.Mutex
 // 前提不变：/reset 持 RunLock（H1）保证正常路径没有在飞 run 越界。本守卫是把
 // "靠调用方守规矩"变成"违反就丢并留证据"——不改事件/回调契约（这种错配概率极低，
 // 改契约要动 emit 与前端，性价比不划算）。
-func newPersistSave(p *persist.Persistence, currentNo func() int, bornNo int, logf func(string)) func(*types.SessionState, int) {
-	return func(s *types.SessionState, seq int) {
+func newPersistSave(p *persist.Persistence, currentNo func() int, bornNo int, logf func(string)) func(*types.SessionState) {
+	return func(s *types.SessionState) {
 		if cur := currentNo(); cur != bornNo {
-			logf(fmt.Sprintf("[persist] 丢弃迟到的会话写入：监听器属于会话 #%d，当前会话 #%d（seq=%d）", bornNo, cur, seq))
+			logf(fmt.Sprintf("[persist] 丢弃迟到的会话写入：监听器属于会话 #%d，当前会话 #%d", bornNo, cur))
 			return
 		}
-		if err := p.SaveSession(&persist.Snapshot{No: bornNo, Seq: seq, State: s}); err != nil {
+		if err := p.SaveSession(&persist.Snapshot{No: bornNo, State: s}); err != nil {
 			logf("[persist] 会话快照写入失败（下一次变更会再试）：" + err.Error())
 		}
 	}

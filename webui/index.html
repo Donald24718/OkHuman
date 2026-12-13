@@ -449,7 +449,7 @@ async function restoreChatBox() {
     b.el.innerHTML = "";
     // 滚动总结（压缩后的历史，2026-09-07）：置顶一张可折叠卡片
     for (const [i, sm] of (j.summaries || []).entries()) {
-      const head = `🗜️ 历史总结 ${i + 1}/${(j.summaries || []).length} · seq ${sm.seq_from}-${sm.seq_to} · ${new Date(sm.created_at).toISOString().slice(0, 16)} · ${sm.chars} 字符` +
+      const head = `🗜️ 历史总结 ${i + 1}/${(j.summaries || []).length} · ${sm.count ? sm.count + " 条 · " : ""}${new Date(sm.created_at).toISOString().slice(0, 16)} · ${sm.chars} 字符` +
         (sm.truncated ? ` · ⚠️ 硬截断（原 ${sm.orig_chars}）` : "");
       const paths = [sm.summary_file && `总结文本：${sm.summary_file}`, sm.record_file && `完整原文：${sm.record_file}`].filter(Boolean).join("\n");
       const body = md(sm.content) + (paths ? `<br><br><code>${esc(paths)}</code>` : "");
@@ -1229,7 +1229,7 @@ async function loadStatus() {
   $("stContext").innerHTML = `
     <div class="kv"><b>消息</b><span>${s.context.messages} 条（${fmtBytes(s.context.msg_chars)}）</span></div>
     <div class="kv"><b>历史总结（窗口）</b><span>${s.context.summary_count || 0} / ${s.context.summary_limit ?? "-"} 条（正文合计 ${fmtBytes(s.context.summary_chars)}）${s.context.summary_truncated ? ` · 其中 ${s.context.summary_truncated} 条已硬截断（上限 ${s.context.summary_max_chars} 字符/条）` : ""}</span></div>
-    ${(s.context.summaries || []).map(sm => `<div class="kv"><b>·</b><span class="mono" style="font-size:12px">seq ${sm.seq_from}-${sm.seq_to} · ${sm.chars} 字符${sm.truncated ? ` · ⚠硬截断（原 ${sm.orig_chars}）` : ""} · ${new Date(sm.created_at).toISOString().slice(0,16)} · 原文 ${esc(sm.record_file || "-")}</span></div>`).join("")}
+    ${(s.context.summaries || []).map(sm => `<div class="kv"><b>·</b><span class="mono" style="font-size:12px">${sm.count ? sm.count + " 条 · " : ""}${sm.chars} 字符${sm.truncated ? ` · ⚠硬截断（原 ${sm.orig_chars}）` : ""} · ${new Date(sm.created_at).toISOString().slice(0,16)} · 原文 ${esc(sm.record_file || "-")}</span></div>`).join("")}
     <div class="kv"><b>总 token（估算）</b><span class="mono">${s.context.total_tokens}${ctxLimitHint(s.context.total_tokens)}（消息 ${s.context.msg_tokens} + 总结 ${s.context.summary_tokens}${s.context.state_snapshot_tokens ? ` + 状态层快照 ${s.context.state_snapshot_tokens}` : ''}）</span></div>
     <div class="kv"><b>上下文构成</b><span class="mono" style="font-size:12px">[summaries ×${s.context.summary_count || 0}] → [messages ×${s.context.messages}]</span></div>`;
   $("stPrompt").innerHTML = `
@@ -1276,7 +1276,7 @@ async function loadStatus() {
     const items = st.items || [];
     $("stStateN").textContent = `在册 ${items.length} / ${st.max_files} 个`;
     $("stState").innerHTML = (items.length
-      ? `<table><tr><th>文件</th><th>字符</th><th>登记于 seq</th></tr>${items.map((it) => `<tr><td class="mono" style="font-size:12px">${esc(it.path)}</td><td class="mono">${it.missing ? '<span class="tag fail">当前读不到</span>' : it.chars + (it.chars > st.max_chars ? ' <span class="tag fail">超单文件上限，不会注入</span>' : "")}</td><td class="mono">${it.added_seq || "-"}</td></tr>`).join("")}</table>`
+      ? `<table><tr><th>文件</th><th>字符</th></tr>${items.map((it) => `<tr><td class="mono" style="font-size:12px">${esc(it.path)}</td><td class="mono">${it.missing ? '<span class="tag fail">当前读不到</span>' : it.chars + (it.chars > st.max_chars ? ' <span class="tag fail">超单文件上限，不会注入</span>' : "")}</td></tr>`).join("")}</table>`
       : '<div class="empty">状态层为空（我用内置的 state 工具，或外部经 POST /state/add 注册文件）</div>')
       + `<div class="kv" style="margin-top:8px"><b>上限</b><span>${st.max_files} 个文件 · 单文件 ${st.max_chars} 字符</span></div>`
       + `<div class="kv"><b>上下文里的状态注入项</b><span>${s.context.state_items || 0} 条（${fmtBytes(s.context.state_item_chars || 0)}；这部分已计入上面"消息"那一栏，不重复加）</span></div>`

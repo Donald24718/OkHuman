@@ -160,11 +160,6 @@ type RawEntry struct {
 	ToolCalls        []ToolCall `json:"tool_calls,omitempty"`
 	ToolCallID       *string    `json:"tool_call_id,omitempty"`
 	ReasoningContent *string    `json:"reasoning_content,omitempty"`
-	// Seq 本条产生时的会话序号（1 起，与 Manager.seq 同步）。带上它，"这批覆盖 seq 几到
-	// 几"直接取 min/max，不必从条数反推——反推只在"只从头部删过"时成立，而压缩会从保留窗
-	// **中间**删掉状态层注入项（2026-11-29），那条前提会破（小邻 A2 实测：摘要头写
-	// seq 3-5，真实消息是 3,5,6）。老数据没这个字段（0）→ 计算处退回反推。
-	Seq int `json:"seq,omitempty"`
 }
 
 // SummaryEntry 一条历史总结（滑动窗口里的一条）。Content 只存正文：表头、
@@ -173,8 +168,7 @@ type RawEntry struct {
 type SummaryEntry struct {
 	Content     string `json:"content"`
 	CreatedAt   int64  `json:"created_at"`
-	SeqFrom     int    `json:"seq_from"` // 本条覆盖的条目 seq 区间（含）
-	SeqTo       int    `json:"seq_to"`
+	Count       int    `json:"count"`        // 本条覆盖了几个条目（0=旧数据里没这个信息）
 	OrigChars   int    `json:"orig_chars"`   // 截断前正文字符数（utf16）
 	Truncated   bool   `json:"truncated"`    // 正文超 context.summary_max_chars 被硬截断
 	SummaryFile string `json:"summary_file"` // 本文落盘路径
@@ -203,9 +197,8 @@ type SessionState struct {
 // 维护，没压缩过的会话一重启就白注一份全文（那是常态，不是边角）。
 // 不存 size/mtime：变化只认内容哈希，多存两个字段只是把边角 bug 写进持久化格式。
 type StateRef struct {
-	Path     string `json:"path"`
-	Hash     string `json:"hash"`
-	AddedSeq int    `json:"added_seq"` // 注册时的会话序号：按清单能对上是哪一刻挂上去的
+	Path string `json:"path"`
+	Hash string `json:"hash"`
 }
 
 // ---------- 事件流 ----------

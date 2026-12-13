@@ -30,14 +30,19 @@ import (
 const SummaryMarker = "[历史总结]"
 
 // RenderSummary 把一条总结渲染成注入上下文的 user 消息：
-// 表头（第几条/覆盖 seq 区间/时间）→ 硬截断提醒（若有，放在正文之前，模型先读到）
+// 表头（第几条/覆盖条数/时间）→ 硬截断提醒（若有，放在正文之前，模型先读到）
 // → 正文 → 两条原文指针（总结文本 + 被压掉的完整存档）。
 // 正文与指针分开存：正文是唯一计量口径（见 Manager 的 summary_max_chars），
 // 指针永不截断 —— 截断了更要去读原文。
 func RenderSummary(idx, total int, sm types.SummaryEntry) string {
 	var b []string
-	b = append(b, fmt.Sprintf("%s %d/%d · 覆盖 seq %d-%d · 生成于 %s",
-		SummaryMarker, idx+1, total, sm.SeqFrom, sm.SeqTo,
+	// 覆盖条数：旧数据（seq 时代落的盘）没有这个信息，就不写这一段 —— 写个 0 是假话。
+	cover := ""
+	if sm.Count > 0 {
+		cover = fmt.Sprintf(" · 覆盖 %d 条", sm.Count)
+	}
+	b = append(b, fmt.Sprintf("%s %d/%d%s · 生成于 %s",
+		SummaryMarker, idx+1, total, cover,
 		time.UnixMilli(sm.CreatedAt).UTC().Format("2006-01-02 15:04 UTC")))
 	if sm.Truncated {
 		b = append(b, fmt.Sprintf("⚠️ 本条总结是硬截断的：正文原有 %d 字符，只保留了前面一部分，"+
@@ -243,8 +248,7 @@ func EstimateMessageTokens(m types.RawEntry, e Est) int {
 // ContextStats /health 的上下文统计
 // SummaryStat 单条摘要在状态页上的展示项
 type SummaryStat struct {
-	SeqFrom    int    `json:"seq_from"`
-	SeqTo      int    `json:"seq_to"`
+	Count      int    `json:"count"`
 	CreatedAt  int64  `json:"created_at"`
 	Chars      int    `json:"chars"`
 	OrigChars  int    `json:"orig_chars"`
@@ -294,7 +298,7 @@ func ContextStatsOf(session *types.SessionState, cpl float64, attachTokens int, 
 		if sm.Truncated {
 			truncCnt++
 		}
-		stats = append(stats, SummaryStat{SeqFrom: sm.SeqFrom, SeqTo: sm.SeqTo, CreatedAt: sm.CreatedAt,
+		stats = append(stats, SummaryStat{Count: sm.Count, CreatedAt: sm.CreatedAt,
 			Chars: ch, OrigChars: sm.OrigChars, Truncated: sm.Truncated, RecordFile: sm.RecordFile})
 	}
 	// 快照也在上下文里，TotalTokens 不带它就是虚低（小影 A6）。它既不是消息也不是摘要，

@@ -15,10 +15,10 @@ func TestSaveLoadSummariesRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	in := &Snapshot{No: 3, Seq: 17, State: &types.SessionState{ID: 3, Summaries: []types.SummaryEntry{
-		{Content: "第一条正文", CreatedAt: 111, SeqFrom: 1, SeqTo: 5, OrigChars: 5, Truncated: false,
+	in := &Snapshot{No: 3, State: &types.SessionState{ID: 3, Summaries: []types.SummaryEntry{
+		{Content: "第一条正文", CreatedAt: 111, Count: 5, OrigChars: 5, Truncated: false,
 			SummaryFile: "/x/ctx-3-a.summary.txt", RecordFile: "/x/ctx-3-a.txt"},
-		{Content: "第二条正文（被截断）", CreatedAt: 222, SeqFrom: 6, SeqTo: 9, OrigChars: 4000, Truncated: true,
+		{Content: "第二条正文（被截断）", CreatedAt: 222, Count: 4, OrigChars: 4000, Truncated: true,
 			SummaryFile: "/x/ctx-3-b.summary.txt", RecordFile: "/x/ctx-3-b.txt"},
 	}, Messages: []types.RawEntry{{Role: "user", Content: "在"}}}}
 	if err := p.SaveSession(in); err != nil {
@@ -33,7 +33,7 @@ func TestSaveLoadSummariesRoundTrip(t *testing.T) {
 	}
 	s := got.State.Summaries[1]
 	if s.Content != "第二条正文（被截断）" || !s.Truncated || s.OrigChars != 4000 ||
-		s.SeqFrom != 6 || s.SeqTo != 9 || s.CreatedAt != 222 || s.RecordFile != "/x/ctx-3-b.txt" {
+		s.Count != 4 || s.CreatedAt != 222 || s.RecordFile != "/x/ctx-3-b.txt" {
 		t.Fatalf("字段丢失/错位：%+v", s)
 	}
 }

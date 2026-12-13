@@ -453,31 +453,25 @@ func TestRestoreKeepsStateLayerWithoutReinjecting(t *testing.T) {
 	}
 }
 
-// 注册不消费 seq（小黑 F1）：seq 与消息一一对应是 batchSeqRange 推区间的前提，
-// 偏移一旦产生会跨压缩、跨重启永久累积。
-func TestStateAddDoesNotConsumeSeq(t *testing.T) {
+// StateAdd 只登记，不产生消息；产生消息的是 SyncState（它才往消息流里加一条状态项）。
+// 这条钉的是"注册即注入"不会发生——注入了却没走 SyncState 的记账，快照与增量项会重复。
+func TestStateAddRegistersWithoutAppendingMessage(t *testing.T) {
 	dir := t.TempDir()
 	m := stateMgr(t, llm.NewFakeLLM(nil), 10, 10000)
 	m.AddMessage(&types.RawEntry{Role: "user", Content: "第一条"})
-	seqBefore := m.seq
+	before := len(m.Session().Messages)
 	if _, err := m.StateAdd(writeFile(t, dir, "a.md", "内容")); err != nil {
 		t.Fatal(err)
 	}
-	if m.seq != seqBefore {
-		t.Fatalf("注册不该消费 seq：%d → %d", seqBefore, m.seq)
+	if len(m.Session().Messages) != before {
+		t.Fatalf("注册不该产生消息：%d → %d 条", before, len(m.Session().Messages))
 	}
-	if got := m.StateList(); len(got) != 1 || got[0].AddedSeq != seqBefore {
-		t.Fatalf("AddedSeq 只作记录，应等于当时最近一条的 seq：%+v", got)
+	if got := m.StateList(); len(got) != 1 || got[0].Path == "" {
+		t.Fatalf("注册后清单里必须有它：%+v", got)
 	}
-	m.SyncState() // 真追加一条状态项时才该递增
-	if m.seq != seqBefore+1 {
-		t.Fatalf("注入状态项应递增 seq：%d", m.seq)
-	}
-	// 若注册消费了 seq，这里推出的区间会整体后移一格（1..2 变成 2..3）
-	nMsg := len(m.Session().Messages)
-	from, to := batchSeqRange(m.seq, nMsg, nMsg)
-	if from != 1 || to != m.seq {
-		t.Fatalf("区间推算与消息不对齐：%d-%d，seq=%d 消息=%d 条", from, to, m.seq, nMsg)
+	m.SyncState()
+	if len(m.Session().Messages) != before+1 {
+		t.Fatalf("SyncState 应注入一条状态项：%d → %d 条", before, len(m.Session().Messages))
 	}
 }
 
@@ -584,29 +578,6 @@ func TestDegradedSnapshotClearsHashSoRecoveryReinjects(t *testing.T) {
 
 // 中途删过（压缩时裁掉保留窗里的状态项）也不能错位 seq 区间（小邻 A2 实测：
 // 摘要头写 seq 3-5，真实消息是 3,5,6）。区间取条目自带的 Seq；旧数据才退回反推。
-func TestSeqRangeSurvivesMidWindowRemoval(t *testing.T) {
-	mk := func(body string, seq int) types.RawEntry {
-		return types.RawEntry{Role: "user", Content: body, Seq: seq}
-	}
-	msgs := []types.RawEntry{
-		mk("正文一", 1),
-		mk(StateMarker+" · /a.md 正文", 0-0), // 状态项在真实代码里也有 Seq，这里给 2
-		mk("正文三", 3),
-		mk("正文四", 4),
-	}
-	msgs[1].Seq = 2
-	kept := withoutStateEntries(msgs) // 中间删掉一条：剩下的真实 seq 是 1,3,4
-	if from, to := seqRangeOfBatch(kept[1:], 4, 4); from != 3 || to != 4 {
-		t.Fatalf("中途删过之后区间应仍按真实 seq：%d-%d（按条数反推会给出 2-3）", from, to)
-	}
-	if from, to := seqRangeOfBatch(kept, 4, 4); from != 1 || to != 4 {
-		t.Fatalf("整段区间取 min/max：%d-%d", from, to)
-	}
-	legacy := []types.RawEntry{mk("旧数据", 0), mk("旧数据", 0)}
-	if from, to := seqRangeOfBatch(legacy, 9, 9); from != 1 || to != 2 {
-		t.Fatalf("没有 Seq 的旧数据应退回按条数反推：%d-%d", from, to)
-	}
-}
 
 // 正常压缩的提交路径：保留窗里的状态项也要裁（小邻 A5 那一刀，此前没有用例钉住——小影
 // 第二轮指出"上轮修的 bug 无回归保障"）。顺带钉住摘要头的 seq 区间取的是真实 seq。
@@ -638,7 +609,7 @@ func TestCompressCommitRemovesRetainedStateItem(t *testing.T) {
 	if len(sums) != 1 {
 		t.Fatalf("应生成一条总结，实际 %d", len(sums))
 	}
-	if sums[0].SeqFrom != 1 || sums[0].SeqTo != 1 {
-		t.Fatalf("摘要头覆盖的 seq 区间应是正文那条的真实 seq（1-1），实际 %d-%d", sums[0].SeqFrom, sums[0].SeqTo)
+	if sums[0].Count != 1 {
+		t.Fatalf("这条摘要应声明覆盖 1 个条目（正文那条），实际 Count=%d", sums[0].Count)
 	}
 }

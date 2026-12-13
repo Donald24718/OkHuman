@@ -124,8 +124,7 @@ func (ap *App) handleHistory(w http.ResponseWriter, r *http.Request) {
 	for _, sm := range sess.Summaries {
 		summaries = append(summaries, map[string]interface{}{
 			"content":      sm.Content,
-			"seq_from":     sm.SeqFrom,
-			"seq_to":       sm.SeqTo,
+			"count":        sm.Count,
 			"created_at":   sm.CreatedAt,
 			"chars":        textutil.UTF16Len(sm.Content),
 			"orig_chars":   sm.OrigChars,
@@ -157,8 +156,7 @@ func (ap *App) handleStatus(w http.ResponseWriter, r *http.Request) {
 			"chars":      textutil.UTF16Len(sm.Content),
 			"orig_chars": sm.OrigChars,
 			"truncated":  sm.Truncated,
-			"seq_from":   sm.SeqFrom,
-			"seq_to":     sm.SeqTo,
+			"count":      sm.Count,
 			"created_at": sm.CreatedAt,
 			"preview":    textutil.UTF16Slice(sm.Content, 120),
 		})

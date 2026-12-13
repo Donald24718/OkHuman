@@ -23,7 +23,7 @@ func newListenerManager(t *testing.T) *Manager {
 func TestUnregisterSameValueTwiceKeepsTheOther(t *testing.T) {
 	m := newListenerManager(t)
 	var hits int
-	f := func(*types.SessionState, int) { hits++ }
+	f := func(*types.SessionState) { hits++ }
 	cancelA := m.AddPersistListener(f)
 	m.AddPersistListener(f) // 同一个值
 
@@ -37,7 +37,7 @@ func TestUnregisterSameValueTwiceKeepsTheOther(t *testing.T) {
 // 形状 B：同一个方法的两次方法值。
 type counter struct{ n int }
 
-func (c *counter) H(*types.SessionState, int) { c.n++ }
+func (c *counter) H(*types.SessionState) { c.n++ }
 
 func TestUnregisterMethodValueKeepsTheOther(t *testing.T) {
 	m := newListenerManager(t)

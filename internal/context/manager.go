@@ -101,13 +101,12 @@ type Manager struct {
 	lastRecordErr, lastSummaryErr error
 	systemPrompt                  string
 	session                       *types.SessionState
-	seq                           int
 	sessionNo                     int
 	recordDir                     string
 	runCtx                        *context.Context // 当前 run 的中止信号（压缩流用；/stop 时连压缩一起中止）
 	compressL                     []listener[func(CompressEvent)]
 	deltaL                        []listener[func(string, types.Delta)]
-	persistL                      []listener[func(*types.SessionState, int)]
+	persistL                      []listener[func(*types.SessionState)]
 	listenSeq                     int      // 监听器编号（按 id 注销，不按函数指针）
 	selfInfo                      SelfInfo // 自我生命感知输入（动态注入 2026-09-20）
 	// 状态层的"上下文里已经有什么"台账：路径 → 已注入内容的哈希（或 stateSync* 哨兵）。
@@ -177,19 +176,6 @@ func (m *Manager) Session() *types.SessionState {
 	return m.snapshotLocked()
 }
 
-// GetSeq / SetSeq 落盘序列号
-func (m *Manager) GetSeq() int {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.seq
-}
-
-func (m *Manager) SetSeq(n int) {
-	m.mu.Lock()
-	m.seq = n
-	m.mu.Unlock()
-}
-
 // SetSessionNo 会话号（/reset 后由 main 更新；会话记录文件名用）
 func (m *Manager) SetSessionNo(n int) {
 	m.mu.Lock()
@@ -235,7 +221,7 @@ func (m *Manager) AddCompressDeltaListener(fn func(string, types.Delta)) func() 
 }
 
 // AddPersistListener 订阅会话变更（落盘监听）；返回注销函数
-func (m *Manager) AddPersistListener(fn func(*types.SessionState, int)) func() {
+func (m *Manager) AddPersistListener(fn func(*types.SessionState)) func() {
 	return subscribe(m, &m.persistL, fn)
 }
 
@@ -301,10 +287,7 @@ func (m *Manager) AddMessage(e *types.RawEntry) {
 	m.changeMu.Lock()
 	defer m.changeMu.Unlock()
 	m.mu.Lock()
-	m.seq++ // 先自增：第一条的 Seq 是 1，与 batchSeqRange 的"1 起"同一口径
-	en := *e
-	en.Seq = m.seq
-	m.session.Messages = append(m.session.Messages, en)
+	m.session.Messages = append(m.session.Messages, *e)
 	m.mu.Unlock()
 
 	m.maybeCompress()
@@ -398,37 +381,6 @@ type compressOutcome struct {
 	Note       string // 失败或降级的原因（可为空）
 }
 
-// batchSeqRange 最旧 nBatch 条消息的真实 seq 区间。totalSeq 是累计计数（只增不减）、
-// nMsg 是压缩前的会话条数，因此当前会话覆盖 totalSeq-nMsg+1..totalSeq，最旧那一批的
-// 起点与它相同、终点再往前推 nBatch-1（2026-11-13 第四轮审计 N6）。
-func batchSeqRange(totalSeq, nMsg, nBatch int) (int, int) {
-	from := totalSeq - nMsg + 1
-	return from, from + nBatch - 1
-}
-
-// seqRangeOfBatch 一批消息真实覆盖的 seq 区间（含端点）。条目自带 Seq 时取 min/max：
-// 中途删过（状态项在压缩时被裁掉）也不会错位。空洞是如实的：原文文件按 seq 命名，取范围。
-// 批里只要有一条没有 Seq（旧数据），整批退回按条数反推，不混两种口径。
-func seqRangeOfBatch(batch []types.RawEntry, totalSeq, nMsg int) (int, int) {
-	from, to, seen := 0, 0, 0
-	for _, e := range batch {
-		if e.Seq <= 0 {
-			continue
-		}
-		if seen == 0 || e.Seq < from {
-			from = e.Seq
-		}
-		if e.Seq > to {
-			to = e.Seq
-		}
-		seen++
-	}
-	if seen < len(batch) {
-		return batchSeqRange(totalSeq, nMsg, len(batch))
-	}
-	return from, to
-}
-
 func (m *Manager) doCompress(batch []types.RawEntry) compressOutcome {
 	m.mu.Lock()
 	ts := m.recordTsLocked()
@@ -458,21 +410,16 @@ func (m *Manager) doCompress(batch []types.RawEntry) compressOutcome {
 	maxChars, keepWin := m.cfg.SummaryMaxChars, m.cfg.KeepSummaries
 	nMsg := len(m.session.Messages)
 	nSum := len(m.session.Summaries)
-	// 批次的真实 seq 区间：m.seq 是累计条数（只增不减），当前会话 N 条对应真实 seq
-	// 是 seq-N+1..seq，最旧 B 条是 seq-N+1..seq-N+B。旧公式写成 seq-B+1..seq，
-	// 系统性偏出 keep 窗条数 → 每条总结的注入头"覆盖 seq a-b"、压缩指令、/history、
-	// /status 全是错值（2026-11-13 第四轮 N6，错自 cfc5315）。
-	seqFrom, seqTo := seqRangeOfBatch(batch, m.seq, nMsg)
 	m.mu.Unlock()
 
 	instruction := fmt.Sprintf(
-		"本次待压缩的是本会话最旧的 %d 条消息（第 1 到第 %d 条，seq %d-%d）。"+
+		"本次待压缩的是本会话最旧的 %d 条消息。"+
 			"它们之后的 %d 条消息是保留的最近原文，另有 %d 条已有的历史总结："+
 			"这些只作背景，不要重写、不要把它们合并进本条总结。\n"+
 			// 状态层注入项在 seq 区间里，但已从本轮输入中排除（见上面 prefix 的过滤）：
 			// 不说明，模型会去找它看不见的消息、或把它当遗漏。
 			"这个范围里以 %s 开头的状态层注入项已被排除，不参与总结，也不会被转述。\n",
-		len(batch), len(batch), seqFrom, seqTo, nMsg-len(batch), nSum, StateMarker) + compressPromptBody
+		len(batch), nMsg-len(batch), nSum, StateMarker) + compressPromptBody
 
 	const scope = "history"
 	const maxAttempts = 3
@@ -545,7 +492,7 @@ func (m *Manager) doCompress(batch []types.RawEntry) compressOutcome {
 		}
 		m.lastSummaryPath = summaryPath
 		entry := types.SummaryEntry{Content: body, CreatedAt: time.Now().UnixMilli(),
-			SeqFrom: seqFrom, SeqTo: seqTo, OrigChars: origChars, Truncated: truncated,
+			Count: len(batch), OrigChars: origChars, Truncated: truncated,
 			SummaryFile: summaryPath, RecordFile: recordPath}
 		m.session.Summaries = append(m.session.Summaries, entry)
 		dropped := []types.SummaryEntry(nil)
@@ -560,14 +507,14 @@ func (m *Manager) doCompress(batch []types.RawEntry) compressOutcome {
 		if truncated {
 			truncNote = fmt.Sprintf("（超 %d 上限已硬截断，原 %d 字符）", maxChars, origChars)
 		}
-		detail := fmt.Sprintf("%d 条最早消息（seq %d-%d）→ 新 1 条总结，正文 %d 字符%s；摘要窗口保留 %d 条",
-			len(batch), seqFrom, seqTo, textutil.UTF16Len(body), truncNote, keepWin)
+		detail := fmt.Sprintf("%d 条最早消息 → 新 1 条总结，正文 %d 字符%s；摘要窗口保留 %d 条",
+			len(batch), textutil.UTF16Len(body), truncNote, keepWin)
 		if summaryPath != "" {
 			detail += "，总结文本已落盘"
 		}
 		for _, d := range dropped {
-			detail += fmt.Sprintf("\n丢弃最旧一条（超出窗口）：seq %d-%d，%d 字符，文本 %s，原文 %s",
-				d.SeqFrom, d.SeqTo, d.OrigChars, d.SummaryFile, d.RecordFile)
+			detail += fmt.Sprintf("\n丢弃最旧一条（超出窗口）：覆盖 %d 条、%d 字符，文本 %s，原文 %s",
+				d.Count, d.OrigChars, d.SummaryFile, d.RecordFile)
 		}
 		m.emit(scope, detail, body, truncated, beforeChars, res.Thinking)
 		return compressOutcome{keepWin: keepWin, Changed: true, Summarized: true}
@@ -702,7 +649,7 @@ func (m *Manager) hardTruncateLocked(recordPath string) {
 	}
 	// 兜底不产生正文（没有 LLM 总结），只留一条带存档指针的条目；它同样受窗口约束。
 	m.session.Summaries = append(m.session.Summaries, types.SummaryEntry{
-		Content: ref, CreatedAt: time.Now().UnixMilli(), SeqFrom: 0, SeqTo: m.seq,
+		Content: ref, CreatedAt: time.Now().UnixMilli(), Count: n - keep,
 		Truncated: false, RecordFile: recordPath})
 	if k := m.cfg.KeepSummaries; k > 0 && len(m.session.Summaries) > k {
 		m.session.Summaries = m.session.Summaries[len(m.session.Summaries)-k:]
@@ -735,7 +682,7 @@ func (m *Manager) writeSummaryFileLocked(ts, text string, origChars int, truncat
 		text,
 	}
 	dir := filepath.Join(m.recordDir, "session-summaries")
-	path := filepath.Join(dir, fmt.Sprintf("ctx-%d-%s-seq%d.summary.txt", m.sessionNo, ts, m.seq))
+	path := filepath.Join(dir, fmt.Sprintf("ctx-%d-%s.summary.txt", m.sessionNo, ts))
 	if err := persist.WritePath(path, strings.Join(lines, "\n")); err != nil {
 		return "", err
 	}
@@ -749,15 +696,15 @@ func (m *Manager) writeSummaryFileLocked(ts, text string, origChars int, truncat
 // "重置会话"（2026-10-18：重置会整体换掉 Manager，旧会话原文除压缩存档外无处可寻
 // → 重置前无条件先存一份全文，主人要的就是这个）。
 // 人类可读的纯文本；结构固定：压缩后总结置顶 → system 提示词 → 消息按时间序。
-// 文件名毫秒精度 + seq 后缀（同毫秒不撞名）。ts 由调用方生成（doCompress 把同一 ts
+// 文件名毫秒精度（2026-12-13 去掉 seq 后缀：两次存档相隔几秒，毫秒戳本身不会撞）。ts 由调用方生成（doCompress 把同一 ts
 // 传给本函数与 writeSummaryFileLocked → 存档/总结同名基座配对）。
 func (m *Manager) writeSessionRecordLocked(ts, reason string) (string, error) {
 	iso := time.Now().UTC().Format("2006-01-02T15:04:05.000Z")
 	var lines []string
 	lines = append(lines, fmt.Sprintf("# 会话完整记录 会话号=%d 生成=%s 触发=%s（单实例：agent 由落盘目录 okhuman-<port>/ 标识）", m.sessionNo, iso, reason))
 	for i, sm := range m.session.Summaries {
-		lines = append(lines, "", fmt.Sprintf("## 历史总结 %d/%d（seq %d-%d，生成于 %s，硬截断=%v）",
-			i+1, len(m.session.Summaries), sm.SeqFrom, sm.SeqTo,
+		lines = append(lines, "", fmt.Sprintf("## 历史总结 %d/%d（覆盖 %d 条，生成于 %s，硬截断=%v）",
+			i+1, len(m.session.Summaries), sm.Count,
 			time.UnixMilli(sm.CreatedAt).UTC().Format("2006-01-02 15:04 UTC"), sm.Truncated), "", sm.Content, "")
 	}
 	lines = append(lines, "## 系统提示词", "", m.systemPrompt, "")
@@ -798,7 +745,7 @@ func (m *Manager) writeSessionRecordLocked(ts, reason string) (string, error) {
 		}
 	}
 	dir := filepath.Join(m.recordDir, "session-records")
-	path := filepath.Join(dir, fmt.Sprintf("ctx-%d-%s-seq%d.txt", m.sessionNo, ts, m.seq))
+	path := filepath.Join(dir, fmt.Sprintf("ctx-%d-%s.txt", m.sessionNo, ts))
 	if err := persist.WritePath(path, strings.Join(lines, "\n")); err != nil {
 		return "", err
 	}
@@ -851,9 +798,8 @@ func (m *Manager) emitPersist() {
 	m.mu.Lock()
 	l := m.persistL
 	state := m.snapshotLocked()
-	seq := m.seq
 	m.mu.Unlock()
 	for _, e := range l {
-		e.fn(state, seq)
+		e.fn(state)
 	}
 }
