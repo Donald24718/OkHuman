@@ -616,6 +616,17 @@ func TestCompressCommitRemovesRetainedStateItem(t *testing.T) {
 // Count 只数"被这条总结覆盖的条数"：状态注入项虽然也被移出会话，但它的内容由快照承载、
 // 不在这条总结里 —— 把它算进"覆盖 N 条"就是高报（2026-12-13 小鲸 低危 4 / 小黑 低危 7，
 // 上一版注释写的口径相反，已按这两份复审改掉）。
+// coverPhrase 是"缺 Count 就不写这段"这条口径的唯一落点（注入头 / 压缩事件 / 会话存档三处
+// 共用）。小黑 第六轮 M5/M8：这三处文案改坏没有一条测试会红 —— 合并成一处之后就钉在这里。
+func TestCoverPhraseOmitsWhenUnknown(t *testing.T) {
+	if got := coverPhrase(0, "覆盖 %d 条、"); got != "" {
+		t.Errorf("没有这个数字时必须整段不写，实得 %q", got)
+	}
+	if got := coverPhrase(3, "覆盖 %d 条、"); got != "覆盖 3 条、" {
+		t.Errorf("有数字时要按调用方那句话拼，实得 %q", got)
+	}
+}
+
 func TestCompressCountExcludesStateEntries(t *testing.T) {
 	dir := t.TempDir()
 	fake := llm.NewFakeLLM([]llm.FakeStep{{Type: "compress", Text: "只总结正文那条"}})
