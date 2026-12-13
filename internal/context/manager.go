@@ -40,7 +40,6 @@ type CompressEvent struct {
 	BeforeChars int
 	AfterChars  int
 	Truncated   bool // 正文超 context.summary_max_chars 被硬截断
-	Window      int  // 当时生效的 context.keep_summaries
 	Text        string
 	Thinking    *string
 }
@@ -442,17 +441,6 @@ func (m *Manager) doCompress(batch []types.RawEntry) (out compressOutcome) {
 	const maxNoText = maxNoTextAttempts
 	var res *CompressResult
 	var noText int
-	// 埋点自己写失败也得被说出来，而且要能数出有几轮失败（小鲸 低危 6c：原来前几轮的
-	// 错误被下一轮覆盖，只有最后一次进 note）。
-	var traceFails int
-	var traceLast error
-	// 埋点写失败要挂在返回给调用方的那句 note 上。挂在出口一次，不在每个出口各包一层：
-	// 少四处噪音，也不会出现"以后新加的出口忘了包"（2026-12-13 第六轮）。
-	defer func() {
-		if traceFails > 0 {
-			out.Note += fmt.Sprintf("；%d 次埋点写入失败（最后一次：%v）", traceFails, traceLast)
-		}
-	}()
 	// attempt 在循环外声明：成功那一轮的轮号要写进埋点（第 1 成就写 1，第 3 成才写 3）。
 	attempt := 0
 	for attempt = 1; ; attempt++ {
@@ -476,10 +464,7 @@ func (m *Manager) doCompress(batch []types.RawEntry) (out compressOutcome) {
 		} else if callErr != nil && !isIdleTimeout(callErr) {
 			kind = "transport"
 		}
-		if e := m.writeCompressTrace(attempt, kind, sessionNo, len(batch), transcriptChars, res, callErr); e != nil {
-			traceFails++
-			traceLast = e
-		}
+		m.writeCompressTrace(attempt, kind, sessionNo, len(batch), transcriptChars, res, callErr)
 		switch kind {
 		case "cancelled":
 			// /stop、/reset 或上一轮已收：这一轮不该再动任何东西。
@@ -508,10 +493,10 @@ func (m *Manager) doCompress(batch []types.RawEntry) (out compressOutcome) {
 					m.emitPersist()
 					// 降级要能直接数出来：以前只能靠"数第三条 no_text"反推（小和 L-6）。
 					// 这一行不是模型尝试：attempt 位填尝试次数，outcome 说明真实动作。
-					if terr := m.writeCompressTrace(noText, "hard_truncate", sessionNo, len(batch), transcriptChars, res, nil); terr != nil {
-						traceFails++
-						traceLast = terr
-					}
+					// 埋点自己写失败在这里不另外声张：同一次压缩里存档/总结的写失败会照原样
+					// 报给调用方，磁盘真坏了信号更响（2026-12-13 第六轮按主人"别为罕见情况
+					// 加代码"删掉那套计数，小K 的 N3 也证明没有任何测试钉它）。
+					m.writeCompressTrace(noText, "hard_truncate", sessionNo, len(batch), transcriptChars, res, nil)
 				}
 				out.Changed, out.Summarized, out.Note = changed, false, note
 				return out
@@ -936,7 +921,6 @@ func (m *Manager) emitLocked(scope, detail, text string, truncated bool, beforeC
 		BeforeChars: beforeChars,
 		AfterChars:  sessionChars(m.session, m.est),
 		Truncated:   truncated,
-		Window:      m.cfg.KeepSummaries,
 		Text:        text,
 		Thinking:    thinking,
 	}

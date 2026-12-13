@@ -29,7 +29,6 @@ type FakeStep struct {
 	Reasoning *string                // 思考增量（可选）
 	Name      string                 // tool: 工具名
 	Args      map[string]interface{} // tool: 工具参数
-	Scope     string                 // compress: history
 	Deltas    []types.Delta          // compress: 流式增量（断言压缩事件流用；nil = 不流式）
 }
 
@@ -130,8 +129,6 @@ func (f *FakeLLM) compressResponse() *types.Response {
 		FinishReason: types.StringPtr("stop"), Usage: fakeUsage()}
 }
 
-// findCompressStep 取脚本里下一条压缩步。FakeStep.Scope 自 2026-12-13 起不参与匹配
-// （请求里已经没有 scope 可对照），只作夹具里的可读性标注。
 // findCompressStep 按调用顺序取**下一个**压缩步骤（2026-12-13 小黑：原来恒取第一个，
 // 于是"每次压缩返回不同正文"的夹具其实每次都产同一句，摘要窗口把丢弃方向做反了也测不出）。
 // 取走的语义与 nextStep 一致：用过就没了；没有压缩步骤时调用方用默认正文（非空）。

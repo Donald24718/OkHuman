@@ -50,7 +50,7 @@ func TestTranscriptShape(t *testing.T) {
 // TestCompressRequestShape 三条消息、system 只有一句、要求放最后。旧形状留下的
 // 那些补丁（"忽略之前指令"、[压缩:scope] 前缀、带工具表）必须都不在。
 func TestCompressRequestShape(t *testing.T) {
-	fake := llm.NewFakeLLM([]llm.FakeStep{{Type: "compress", Scope: "history", Text: "总结正文"}})
+	fake := llm.NewFakeLLM([]llm.FakeStep{{Type: "compress", Text: "总结正文"}})
 	transcript := Transcript([]types.RawEntry{{Role: "user", Content: "原始那句话"}})
 	res, err := CompressOnce(context.Background(), fake, transcript, CompressOpts{
 		Instruction: compressInstruction(30000),

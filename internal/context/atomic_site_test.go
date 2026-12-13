@@ -28,7 +28,7 @@ func noTmpResidue(t *testing.T, dir string) {
 func TestDumpAndSummaryAtomicNoResidue(t *testing.T) {
 	dataDir := t.TempDir()
 	m := NewManager(llm.NewFakeLLM([]llm.FakeStep{
-		{Type: "compress", Scope: "history", Text: "（假压缩总结）"},
+		{Type: "compress", Text: "（假压缩总结）"},
 	}), Cfg{MaxTokens: 10, KeepRecentChars: 5, HardTruncChars: 100, StreamIdleMS: 200, CharsPerToken: 1}, "sys", dataDir)
 	for i := 0; i < 6; i++ {
 		m.AddMessage(&types.RawEntry{Role: "user", Content: strings.Repeat("内容", 60)})

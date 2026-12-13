@@ -229,7 +229,7 @@ func TestStateSyncChangeDetection(t *testing.T) {
 // 位置在全部历史之前，会话里那些增量项不再残留。
 func TestStateExcludedFromCompressAndRefreshedAfter(t *testing.T) {
 	dir := t.TempDir()
-	fake := llm.NewFakeLLM([]llm.FakeStep{{Type: "compress", Scope: "history", Text: "压缩出来的总结"}})
+	fake := llm.NewFakeLLM([]llm.FakeStep{{Type: "compress", Text: "压缩出来的总结"}})
 	m := NewManager(fake, Cfg{
 		MaxTokens: 300, KeepRecentChars: 20, HardTruncChars: 4000, StreamIdleMS: 200,
 		CharsPerToken: 1, KeepSummaries: 5, SummaryMaxChars: 30000, StateMaxFiles: 10, StateMaxChars: 10000,
@@ -319,7 +319,7 @@ func TestStateCountedAndPersisted(t *testing.T) {
 // 批次里只剩状态项时不该付一次 LLM 往返、更不该提交一条空总结（小影 A2）。
 func TestStateOnlyBatchSkipsLLM(t *testing.T) {
 	dir := t.TempDir()
-	fake := llm.NewFakeLLM([]llm.FakeStep{{Type: "compress", Scope: "history", Text: "本不该被生成的总结"}})
+	fake := llm.NewFakeLLM([]llm.FakeStep{{Type: "compress", Text: "本不该被生成的总结"}})
 	// MaxTokens 要大：手动压缩（CompressNow）不看阈值，只按保留窗划批；阈值小会让
 	// SyncState 里的自动压缩先把状态项吃掉，测不到要测的那条路。
 	m := NewManager(fake, Cfg{
@@ -506,7 +506,7 @@ func TestRestartWithoutAnySnapshotDoesNotReinject(t *testing.T) {
 func TestRestartAfterPostCompressUpdateDoesNotReinject(t *testing.T) {
 	dir := t.TempDir()
 	p := writeFile(t, dir, "a.md", strings.Repeat("v1", 200))
-	fake := llm.NewFakeLLM([]llm.FakeStep{{Type: "compress", Scope: "history", Text: "第一段总结"}})
+	fake := llm.NewFakeLLM([]llm.FakeStep{{Type: "compress", Text: "第一段总结"}})
 	m := stateMgrWithLLM(t, fake, 10, 10000)
 	if _, err := m.StateAdd(p); err != nil {
 		t.Fatal(err)
@@ -535,8 +535,8 @@ func TestDegradedSnapshotClearsHashSoRecoveryReinjects(t *testing.T) {
 	dir := t.TempDir()
 	p := writeFile(t, dir, "a.md", strings.Repeat("内", 300))
 	fake := llm.NewFakeLLM([]llm.FakeStep{
-		{Type: "compress", Scope: "history", Text: "第一段总结"},
-		{Type: "compress", Scope: "history", Text: "第二段总结"},
+		{Type: "compress", Text: "第一段总结"},
+		{Type: "compress", Text: "第二段总结"},
 	})
 	m := stateMgrWithLLM(t, fake, 10, 10000)
 	if _, err := m.StateAdd(p); err != nil {
@@ -582,7 +582,7 @@ func TestDegradedSnapshotClearsHashSoRecoveryReinjects(t *testing.T) {
 // 第二轮指出"上轮修的 bug 无回归保障"）。顺带钉住摘要头的 seq 区间取的是真实 seq。
 func TestCompressCommitRemovesRetainedStateItem(t *testing.T) {
 	dir := t.TempDir()
-	fake := llm.NewFakeLLM([]llm.FakeStep{{Type: "compress", Scope: "history", Text: "正文的总结"}})
+	fake := llm.NewFakeLLM([]llm.FakeStep{{Type: "compress", Text: "正文的总结"}})
 	m := stateMgrWithLLM(t, fake, 10, 10000) // 保留窗 10 字符 → 只留最新一条
 	if _, err := m.StateAdd(writeFile(t, dir, "a.md", strings.Repeat("内容", 60))); err != nil {
 		t.Fatal(err)
@@ -618,7 +618,7 @@ func TestCompressCommitRemovesRetainedStateItem(t *testing.T) {
 // 上一版注释写的口径相反，已按这两份复审改掉）。
 func TestCompressCountExcludesStateEntries(t *testing.T) {
 	dir := t.TempDir()
-	fake := llm.NewFakeLLM([]llm.FakeStep{{Type: "compress", Scope: "history", Text: "只总结正文那条"}})
+	fake := llm.NewFakeLLM([]llm.FakeStep{{Type: "compress", Text: "只总结正文那条"}})
 	m := stateMgrWithLLM(t, fake, 10, 10000) // 保留窗 10 字符 → 只留最新一条
 	if _, err := m.StateAdd(writeFile(t, dir, "a.md", strings.Repeat("内容", 60))); err != nil {
 		t.Fatal(err)

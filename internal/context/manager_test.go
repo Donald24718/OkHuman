@@ -20,7 +20,7 @@ import (
 // 配合 -race 运行可抓旧的并发 append/切批竞态。
 func TestConcurrentAddMessageCompression(t *testing.T) {
 	fake := llm.NewFakeLLM([]llm.FakeStep{
-		{Type: "compress", Scope: "history", Text: "（假压缩总结）"},
+		{Type: "compress", Text: "（假压缩总结）"},
 	})
 	m := NewManager(fake, Cfg{
 		MaxTokens:       10, // 极小 → 每次都触发压缩
@@ -93,7 +93,7 @@ func TestContextStatsSummaries(t *testing.T) {
 func TestSummaryFilePairing(t *testing.T) {
 	dir := t.TempDir()
 	fake := llm.NewFakeLLM([]llm.FakeStep{
-		{Type: "compress", Scope: "history", Text: "（假压缩总结）"},
+		{Type: "compress", Text: "（假压缩总结）"},
 	})
 	m := NewManager(fake, Cfg{
 		MaxTokens:       10,

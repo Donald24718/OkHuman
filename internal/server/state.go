@@ -142,7 +142,6 @@ type CompressLogEntry struct {
 	Before    int    `json:"before"`
 	After     int    `json:"after"`
 	Truncated bool   `json:"truncated"` // 摘要正文被 summary_max_chars 硬截断
-	Window    int    `json:"window"`    // 当时生效的 context.keep_summaries
 }
 
 // DoomLogEntry doom/bg 日志条目（/status doom 字段）
@@ -283,7 +282,6 @@ func pushCompressLog(a *AgentState, e ctxmgr.CompressEvent) {
 		Before:    e.BeforeChars,
 		After:     e.AfterChars,
 		Truncated: e.Truncated,
-		Window:    e.Window,
 	})
 	a.logMu.Unlock()
 }

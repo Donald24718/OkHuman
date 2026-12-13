@@ -35,7 +35,7 @@ func addLong(m *Manager, n int) {
 // 注入时开头就提醒模型"这条是硬截断的"。提醒行本身也计入上限。
 func TestSummaryHardTruncate(t *testing.T) {
 	long := strings.Repeat("甲", 3000)
-	m := newWindowManager(t, []llm.FakeStep{{Type: "compress", Scope: "history", Text: long}}, 5, 1200)
+	m := newWindowManager(t, []llm.FakeStep{{Type: "compress", Text: long}}, 5, 1200)
 	addLong(m, 3)
 	sess := m.Session()
 	if len(sess.Summaries) < 1 {
@@ -73,7 +73,7 @@ func TestSummaryWindowDrop(t *testing.T) {
 	// 每次压缩给不同的正文：窗口里留下的必须是**最后**产出的那几条，这才测得出顺序。
 	var steps []llm.FakeStep
 	for i := 1; i <= 8; i++ {
-		steps = append(steps, llm.FakeStep{Type: "compress", Scope: "history", Text: fmt.Sprintf("总结 S%d", i)})
+		steps = append(steps, llm.FakeStep{Type: "compress", Text: fmt.Sprintf("总结 S%d", i)})
 	}
 	m := newWindowManager(t, steps, 2, 30000)
 	m.AddCompressListener(func(e CompressEvent) { evs = append(evs, e) })
@@ -119,7 +119,7 @@ func TestSummaryWindowDrop(t *testing.T) {
 func TestSummaryThinkingNotCounted(t *testing.T) {
 	think := strings.Repeat("思考", 2000)
 	m := newWindowManager(t, []llm.FakeStep{{
-		Type: "compress", Scope: "history", Text: "短正文", Reasoning: &think,
+		Type: "compress", Text: "短正文", Reasoning: &think,
 	}}, 5, 1000)
 	addLong(m, 3)
 	sess := m.Session()
