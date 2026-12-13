@@ -246,8 +246,7 @@ func TestStateExcludedFromCompressAndRefreshedAfter(t *testing.T) {
 	// 压缩请求里不该出现状态层（模型压缩时不看状态内容）
 	var sawCompress bool
 	for _, req := range fake.Requests {
-		last := types.AsString(req[len(req)-1].Content)
-		if !strings.HasPrefix(last, types.CompressMarkerPrefix) && !strings.Contains(last, "[压缩:") {
+		if !types.IsCompressRequest(req) {
 			continue
 		}
 		sawCompress = true

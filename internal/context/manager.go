@@ -17,8 +17,10 @@ package context
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"okhuman/internal/textutil"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -367,8 +369,11 @@ func (m *Manager) estimateTotalLocked() int {
 // 2026-11-05 语义：一次压缩只覆盖 batch（已有摘要与保留的最近原文不进新摘要，
 // 指令里明确划定范围），产出正文按 cfg.SummaryMaxChars 硬截断，然后 append 进
 // 摘要窗口；窗口超过 cfg.KeepSummaries 就从头部丢弃（不级联合并）。
-// 失败兜底：空闲超时重试共 3 次 → 仍失败 hardTruncate；空输出/其他错误 →
-// session 不变（下一轮消息再试，原文已落盘不丢）。
+// 请求形状与判据见 compress.go：专用 system + 纯文本转写 + 末尾要求；不带工具、
+// 思考、附件、已有摘要。判据只有一条 —— 有没有正文。没有就重试，共 3 次；
+// 3 次都没有正文 → hardTruncate（2026-12-13 主人定）。
+// 代价照实写：这条请求与主循环没有任何共同前缀，所以每次压缩都付全量 prefill；
+// 重试之间前缀完全相同，第二、三次基本落在引擎的前缀缓存上（实测 3 秒级）。
 // compressOutcome 一次压缩的真实结果。CompressNow 据此决定返回给用户的 ok 与文案：
 // 旧实现无条件回 true，模型报错/空输出时用户看到"已提交压缩…新增 1 条总结"，
 // 而会话其实一点没变（2026-11-13 四方审计：小影 R2、小黑 #11）。
@@ -389,15 +394,14 @@ func (m *Manager) doCompress(batch []types.RawEntry) compressOutcome {
 	beforeChars := sessionChars(m.session, m.est)
 	// 状态层不进压缩输入（2026-11-29 主人定）：压缩轮既不看状态内容、也不因压缩追加
 	// 状态项。状态项本身随 batch 一起被删；删完按注册表重建快照（见下面提交处）。
-	// 代价如实说明：这条 prefix 与主循环的不一致，压缩那一次要付全量 prefill。
-	prefix := withoutStateMessages(m.composeLocked())
+	// 新形状下这是自动的：转写只由 batch 生成，快照根本不在输入里。
 	// 小影 2026-11-29 A2：批次里若只剩状态注入项，滤完就没有任何可总结的正文——
 	// 那时不该付一次 LLM 往返、更不该提交一条空总结（它照样占 keep_summaries 一格）。
 	// 直接裁掉并刷新快照；走"降级"口径（改了会话、没有总结），不谎报成压缩成功。
 	if len(withoutStateEntries(batch)) == 0 {
 		n := len(batch)
 		// 保留窗里若有状态项也一并裁掉：这里同样刷新了快照，留着就是同一文件两份全文
-		// （小邻 A3）。mid-window 删除不会错位 seq 区间——区间按条目自带的 Seq 取。
+		// （小邻 A3）。
 		m.session.Messages = withoutStateEntries(m.session.Messages[n:])
 		m.refreshStateSnapshotLocked()
 		note := fmt.Sprintf("待压的 %d 条全是状态层注入项，没有正文可总结：已直接丢弃（保留窗里的状态项也一并裁掉，免得与快照重复）并按注册表刷新快照，未生成总结", n)
@@ -406,119 +410,121 @@ func (m *Manager) doCompress(batch []types.RawEntry) compressOutcome {
 		m.emitPersist()
 		return compressOutcome{keepWin: m.cfg.KeepRecentChars, Note: note, Changed: true}
 	}
+	transcript := Transcript(withoutStateEntries(batch))
+	transcriptChars := textutil.UTF16Len(transcript)
+	sessionNo := m.sessionNo
 	streamIdleMS := m.cfg.StreamIdleMS
 	maxChars, keepWin := m.cfg.SummaryMaxChars, m.cfg.KeepSummaries
-	nMsg := len(m.session.Messages)
-	nSum := len(m.session.Summaries)
+	instruction := compressInstruction(maxChars)
 	m.mu.Unlock()
-
-	instruction := fmt.Sprintf(
-		"本次待压缩的是本会话最旧的 %d 条消息。"+
-			"它们之后的 %d 条消息是保留的最近原文，另有 %d 条已有的历史总结："+
-			"这些只作背景，不要重写、不要把它们合并进本条总结。\n"+
-			// 状态层注入项在 seq 区间里，但已从本轮输入中排除（见上面 prefix 的过滤）：
-			// 不说明，模型会去找它看不见的消息、或把它当遗漏。
-			"这个范围里以 %s 开头的状态层注入项已被排除，不参与总结，也不会被转述。\n",
-		len(batch), nMsg-len(batch), nSum, StateMarker) + compressPromptBody
 
 	const scope = "history"
 	const maxAttempts = 3
-	for attempt := 1; ; attempt++ {
-		res, err := CompressOnce(m.runContext(), m.llmLocked(), prefix, scope, instruction, CompressOpts{
-			OnDelta: func(d types.Delta) { m.emitCompressDelta(scope, d) },
-			IdleMS:  streamIdleMS,
+	var res *CompressResult
+	// attempt 在循环外声明：成功那一轮的轮号要写进埋点（第 1 成就写 1，第 3 成才写 3）。
+	attempt := 0
+	for attempt = 1; attempt <= maxAttempts; attempt++ {
+		var callErr error
+		res, callErr = CompressOnce(m.runContext(), m.llmLocked(), transcript, CompressOpts{
+			Instruction: instruction,
+			OnDelta:     func(d types.Delta) { m.emitCompressDelta(scope, d) },
+			IdleMS:      streamIdleMS,
 		})
-		if err != nil {
-			if _, ok := err.(*llm.IdleTimeoutError); !ok {
-				m.emit(scope, "压缩失败："+err.Error(), "", false, beforeChars, nil)
-				return compressOutcome{keepWin: keepWin, Note: "压缩请求失败：" + err.Error()}
-			}
-			if attempt >= maxAttempts {
-				m.mu.Lock()
-				m.hardTruncateLocked(recordPath)
-				m.mu.Unlock()
-				return compressOutcome{keepWin: keepWin, Changed: true, Note: fmt.Sprintf(
-					"连续 %d 次空闲超时：已放弃 LLM 压缩，改为硬截断（没有生成总结）", maxAttempts)}
-			}
-			m.emit(scope, fmt.Sprintf("压缩空闲超时（%dms 无响应），重试 %d/%d", streamIdleMS, attempt, maxAttempts), "", false, beforeChars, nil)
-			continue
+		if callErr == nil && res.Text != "" {
+			break // 有正文就算成。判据只有这一条（2026-12-13 主人定）：不识别工具调用文本、
+			// 不看结构 —— 请求里已经没有任何工具形状可模仿，那种失败没有产生机制。
 		}
-		if res.Text == "" {
-			m.emit(scope, "压缩失败：模型空输出", "", false, beforeChars, nil)
-			return compressOutcome{keepWin: keepWin, Note: "模型空输出，没有生成总结"}
+		why := "模型没有产出正文"
+		if callErr != nil {
+			why = callErr.Error()
 		}
-		m.mu.Lock()
-		if len(batch) == 0 || len(batch) > len(m.session.Messages) {
-			// 内部不一致：没有原文可删（或批次大于会话）。此时若继续放 summary，
-			// 上下文只会**变长**却报"压缩成功"，所以直接退出（2026-11-13 四方审计）。
+		traceErr := m.writeCompressTrace(attempt, "no_text", sessionNo, len(batch), transcriptChars, res, callErr)
+		if attempt == maxAttempts {
+			m.mu.Lock()
+			m.hardTruncateLocked(recordPath)
 			m.mu.Unlock()
-			return compressOutcome{keepWin: keepWin, Note: "内部不一致：待压批次与实际会话不匹配，会话未改动"}
-		}
-		// 落在保留窗里的状态注入项也删掉：keepWindowLocked 只按字符划窗，不会替我删它，
-		// 留着就是同一份文件两份全文（快照已经把最新版带上了）。纯 append 只在压缩前成立，
-		// 压缩点是全链路唯一允许改写已存在消息的地方。
-		m.session.Messages = withoutStateEntries(m.session.Messages[len(batch):])
-		// 压缩后刷新状态层：被删掉的状态增量项换成一份按当前文件重建的全文快照，
-		// 注入位置在全部历史之前（见 ComposeMessages）。前缀此刻已断，重写它免费。
-		m.refreshStateSnapshotLocked()
-		origChars := textutil.UTF16Len(res.Text)
-		// 提醒行本身也计入上限：先算出提醒，再按 剩余空间 截正文 ——
-		// 保证"注入的这条正文"始终 ≤ summary_max_chars，不靠事后超一点。
-		note := ""
-		truncated := origChars > maxChars
-		if truncated {
-			note = fmt.Sprintf("\n（正文已按 %d 字符上限硬截断，截断前 %d 字符）", maxChars, origChars)
-		}
-		room := maxChars
-		if n2 := maxChars - textutil.UTF16Len(note); truncated && n2 > 0 {
-			room = n2
-		}
-		body, _ := textutil.UTF16Truncate(res.Text, room)
-		if truncated {
-			body = strings.TrimSpace(body) + note
-		}
-		// 总结正文落盘 session-summaries/（与 records 存档同名基座配对）；写失败不阻断压缩
-		var summaryPath string
-		// 每轮先复位再尝试：只在出错时赋值的话，任何一次历史写失败会一直挂在
-		// CompressNow 的 detail 上（对照 lastRecordErr 每轮必赋值）。2026-11-13 小影指出。
-		m.lastSummaryErr = nil
-		if recErr == nil {
-			var sumErr error
-			summaryPath, sumErr = m.writeSummaryFileLocked(ts, body, origChars, truncated, beforeChars, recordPath)
-			if sumErr != nil {
-				summaryPath = ""
-				m.lastSummaryErr = sumErr
+			note := fmt.Sprintf("连续 %d 次没有正文（最后一次：%s）：已放弃 LLM 压缩，改为硬截断（没有生成总结）", maxAttempts, why)
+			if traceErr != nil {
+				note += "；埋点写入失败：" + traceErr.Error()
 			}
+			return compressOutcome{keepWin: keepWin, Changed: true, Note: note}
 		}
-		m.lastSummaryPath = summaryPath
-		entry := types.SummaryEntry{Content: body, CreatedAt: time.Now().UnixMilli(),
-			Count: len(batch), OrigChars: origChars, Truncated: truncated,
-			SummaryFile: summaryPath, RecordFile: recordPath}
-		m.session.Summaries = append(m.session.Summaries, entry)
-		dropped := []types.SummaryEntry(nil)
-		if keepWin > 0 && len(m.session.Summaries) > keepWin {
-			k := len(m.session.Summaries) - keepWin
-			dropped = m.session.Summaries[:k]
-			m.session.Summaries = m.session.Summaries[k:]
-		}
-		m.mu.Unlock()
-
-		truncNote := ""
-		if truncated {
-			truncNote = fmt.Sprintf("（超 %d 上限已硬截断，原 %d 字符）", maxChars, origChars)
-		}
-		detail := fmt.Sprintf("%d 条最早消息 → 新 1 条总结，正文 %d 字符%s；摘要窗口保留 %d 条",
-			len(batch), textutil.UTF16Len(body), truncNote, keepWin)
-		if summaryPath != "" {
-			detail += "，总结文本已落盘"
-		}
-		for _, d := range dropped {
-			detail += fmt.Sprintf("\n丢弃最旧一条（超出窗口）：覆盖 %d 条、%d 字符，文本 %s，原文 %s",
-				d.Count, d.OrigChars, d.SummaryFile, d.RecordFile)
-		}
-		m.emit(scope, detail, body, truncated, beforeChars, res.Thinking)
-		return compressOutcome{keepWin: keepWin, Changed: true, Summarized: true}
+		m.emit(scope, fmt.Sprintf("压缩第 %d/%d 次没有正文（%s），重试", attempt, maxAttempts, why), "", false, beforeChars, nil)
 	}
+	m.mu.Lock()
+	if len(batch) == 0 || len(batch) > len(m.session.Messages) {
+		// 内部不一致：没有原文可删（或批次大于会话）。此时若继续放 summary，
+		// 上下文只会**变长**却报"压缩成功"，所以直接退出（2026-11-13 四方审计）。
+		m.mu.Unlock()
+		return compressOutcome{keepWin: keepWin, Note: "内部不一致：待压批次与实际会话不匹配，会话未改动"}
+	}
+	// 落在保留窗里的状态注入项也删掉：keepWindowLocked 只按字符划窗，不会替我删它，
+	// 留着就是同一份文件两份全文（快照已经把最新版带上了）。纯 append 只在压缩前成立，
+	// 压缩点是全链路唯一允许改写已存在消息的地方。
+	m.session.Messages = withoutStateEntries(m.session.Messages[len(batch):])
+	// 压缩后刷新状态层：被删掉的状态增量项换成一份按当前文件重建的全文快照，
+	// 注入位置在全部历史之前（见 ComposeMessages）。前缀此刻已断，重写它免费。
+	m.refreshStateSnapshotLocked()
+	origChars := textutil.UTF16Len(res.Text)
+	// 提醒行本身也计入上限：先算出提醒，再按 剩余空间 截正文 ——
+	// 保证"注入的这条正文"始终 ≤ summary_max_chars，不靠事后超一点。
+	note := ""
+	truncated := origChars > maxChars
+	if truncated {
+		note = fmt.Sprintf("\n（正文已按 %d 字符上限硬截断，截断前 %d 字符）", maxChars, origChars)
+	}
+	room := maxChars
+	if n2 := maxChars - textutil.UTF16Len(note); truncated && n2 > 0 {
+		room = n2
+	}
+	body, _ := textutil.UTF16Truncate(res.Text, room)
+	if truncated {
+		body = strings.TrimSpace(body) + note
+	}
+	// 总结正文落盘 session-summaries/（与 records 存档同名基座配对）；写失败不阻断压缩
+	var summaryPath string
+	// 每轮先复位再尝试：只在出错时赋值的话，任何一次历史写失败会一直挂在
+	// CompressNow 的 detail 上（对照 lastRecordErr 每轮必赋值）。2026-11-13 小影指出。
+	m.lastSummaryErr = nil
+	if recErr == nil {
+		var sumErr error
+		summaryPath, sumErr = m.writeSummaryFileLocked(ts, body, origChars, truncated, beforeChars, recordPath)
+		if sumErr != nil {
+			summaryPath = ""
+			m.lastSummaryErr = sumErr
+		}
+	}
+	m.lastSummaryPath = summaryPath
+	entry := types.SummaryEntry{Content: body, CreatedAt: time.Now().UnixMilli(),
+		Count: len(batch), OrigChars: origChars, Truncated: truncated,
+		SummaryFile: summaryPath, RecordFile: recordPath}
+	m.session.Summaries = append(m.session.Summaries, entry)
+	dropped := []types.SummaryEntry(nil)
+	if keepWin > 0 && len(m.session.Summaries) > keepWin {
+		k := len(m.session.Summaries) - keepWin
+		dropped = m.session.Summaries[:k]
+		m.session.Summaries = m.session.Summaries[k:]
+	}
+	m.mu.Unlock()
+
+	truncNote := ""
+	if truncated {
+		truncNote = fmt.Sprintf("（超 %d 上限已硬截断，原 %d 字符）", maxChars, origChars)
+	}
+	detail := fmt.Sprintf("%d 条最早消息 → 新 1 条总结，正文 %d 字符%s；摘要窗口保留 %d 条",
+		len(batch), textutil.UTF16Len(body), truncNote, keepWin)
+	if summaryPath != "" {
+		detail += "，总结文本已落盘"
+	}
+	for _, d := range dropped {
+		detail += fmt.Sprintf("\n丢弃最旧一条（超出窗口）：覆盖 %d 条、%d 字符，文本 %s，原文 %s",
+			d.Count, d.OrigChars, d.SummaryFile, d.RecordFile)
+	}
+	if e := m.writeCompressTrace(attempt, "ok", sessionNo, len(batch), transcriptChars, res, nil); e != nil {
+		detail += "；埋点写入失败：" + e.Error()
+	}
+	m.emit(scope, detail, body, truncated, beforeChars, res.Thinking)
+	return compressOutcome{keepWin: keepWin, Changed: true, Summarized: true}
 }
 
 // emitCompressDelta 广播压缩流增量（WebUI "压缩中" 实时显示）
@@ -687,6 +693,42 @@ func (m *Manager) writeSummaryFileLocked(ts, text string, origChars int, truncat
 		return "", err
 	}
 	return path, nil
+}
+
+// writeCompressTrace 压缩埋点：每次尝试一行 JSONL，落 recordDir/compress-trace.jsonl
+// （2026-12-13 随新压缩轮装回）。新实现只有一条判据（有没有正文），于是质量与花费
+// 只能从这里看：每一轮各记一行（含 prompt/cached/completion 与 thinking_off），
+// 不然"要不要加兜底""重试到底贵不贵"这种判断又只能靠嘴。
+// 失败不改变压缩结果，只把错误带回给调用方写进 detail。
+func (m *Manager) writeCompressTrace(attempt int, outcome string, sessionNo, batchMsgs, batchChars int, res *CompressResult, callErr error) error {
+	rec := map[string]interface{}{
+		"at": time.Now().UnixMilli(), "session": sessionNo, "attempt": attempt,
+		"outcome": outcome, "batch_msgs": batchMsgs, "transcript_chars": batchChars,
+	}
+	if res != nil {
+		rec["text_chars"] = textutil.UTF16Len(res.Text)
+		rec["thinking_off"] = res.ThinkingOff
+		rec["prompt_tokens"] = res.Usage.PromptTokens
+		rec["cached_tokens"] = res.Usage.CachedTokens
+		rec["completion_tokens"] = res.Usage.CompletionTokens
+	}
+	if callErr != nil {
+		rec["err"] = callErr.Error()
+	}
+	b, err := json.Marshal(rec)
+	if err != nil {
+		return err
+	}
+	f, err := os.OpenFile(filepath.Join(m.recordDir, "compress-trace.jsonl"),
+		os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o640)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if _, err := f.Write(append(b, '\n')); err != nil {
+		return err
+	}
+	return nil
 }
 
 // writeSessionRecordLocked 生成会话完整记录（recordDir/session-records/

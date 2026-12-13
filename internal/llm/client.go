@@ -176,7 +176,11 @@ func wrapTools(tools []types.ToolSpec) []map[string]interface{} {
 	return out
 }
 
-func (c *OpenAiClient) buildBody(messages []types.Message, tools []types.ToolSpec, stream bool) ([]byte, error) {
+// buildBody 组装请求体。kw 是请求级 chat_template_kwargs（nil = 不带）：
+// 这个引擎的 qwen4 模板只认 enable_thinking / reasoning_effort 这类键，
+// serve/qwen4_dialect.py:template_kwargs 会把 {"enable_thinking":false} 规范化成
+// 关闭思考，serve.py 还把非思考请求路由到单趟循环（loop_passes=1）——省的是真时间。
+func (c *OpenAiClient) buildBody(messages []types.Message, tools []types.ToolSpec, stream bool, kw map[string]interface{}) ([]byte, error) {
 	body := map[string]interface{}{
 		"model":    c.cfg.Model,
 		"messages": messages,
@@ -188,6 +192,9 @@ func (c *OpenAiClient) buildBody(messages []types.Message, tools []types.ToolSpe
 	if len(tools) > 0 {
 		body["tools"] = wrapTools(tools)
 		body["tool_choice"] = "auto"
+	}
+	if len(kw) > 0 {
+		body["chat_template_kwargs"] = kw
 	}
 	return json.Marshal(body)
 }
@@ -289,13 +296,23 @@ func (c *OpenAiClient) idleFallback() time.Duration {
 	return time.Duration(math.Max(float64(c.cfg.TimeoutMS), 600000)) * time.Millisecond
 }
 
+// CompleteStreamNoThinking 见 llm.NoThinkStreamer：请求带 enable_thinking=false，
+// 并且**不带工具**（压缩轮的输入里不该有任何可模仿的工具形状）。
+func (c *OpenAiClient) CompleteStreamNoThinking(ctx context.Context, messages []types.Message, onDelta func(types.Delta), idleMs int) (*types.Response, error) {
+	return c.stream(ctx, messages, nil, map[string]interface{}{"enable_thinking": false}, onDelta, idleMs)
+}
+
 func (c *OpenAiClient) CompleteStream(ctx context.Context, messages []types.Message, tools []types.ToolSpec, onDelta func(types.Delta), idleMs int) (*types.Response, error) {
+	return c.stream(ctx, messages, tools, nil, onDelta, idleMs)
+}
+
+func (c *OpenAiClient) stream(ctx context.Context, messages []types.Message, tools []types.ToolSpec, kw map[string]interface{}, onDelta func(types.Delta), idleMs int) (*types.Response, error) {
 	// 测试里发现的真隐患：processFrame 无条件调 onDelta，调用方传 nil 就 panic
 	//（生产里 agent 总传闭包所以没炸过）。归一化一次，下游不必处处防。
 	if onDelta == nil {
 		onDelta = func(types.Delta) {}
 	}
-	data, err := c.buildBody(messages, tools, true)
+	data, err := c.buildBody(messages, tools, true, kw)
 	if err != nil {
 		return nil, err
 	}

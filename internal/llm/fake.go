@@ -35,11 +35,14 @@ type FakeStep struct {
 
 // FakeLLM 确定性 LLM（实现 LlmClient 接口）
 type FakeLLM struct {
-	mu           sync.Mutex
-	steps        []FakeStep
-	Requests     [][]types.Message // 所有收到的请求（深拷贝，断言用）
-	ChunkDelayMS int               // 流式增量间隔 ms（测试可调，默认 0 = 立即）
-	PreDelayMS   int               // 首块前延迟 ms（模拟真实 LLM prefill/思考耗时，测试可调，默认 0）
+	mu       sync.Mutex
+	steps    []FakeStep
+	Requests [][]types.Message // 所有收到的请求（深拷贝，断言用）
+	// NoThinkingCalls 走了 CompleteStreamNoThinking 的次数。压缩轮必须走那条路，
+	// 这条计数就是它的证据；没有计数，"我关了吗"只能靠读代码猜。
+	NoThinkingCalls int
+	ChunkDelayMS    int // 流式增量间隔 ms（测试可调，默认 0 = 立即）
+	PreDelayMS      int // 首块前延迟 ms（模拟真实 LLM prefill/思考耗时，测试可调，默认 0）
 }
 
 // NewFakeLLM 新建
@@ -47,17 +50,11 @@ func NewFakeLLM(steps []FakeStep) *FakeLLM {
 	return &FakeLLM{steps: steps, Requests: [][]types.Message{}}
 }
 
-// compressScope 末条消息的压缩 scope（非压缩请求 → "", false）。
-// 解析在 types 里与生成方共用一份字面量（见 types.CompressMarkerPrefix）。
-func (f *FakeLLM) compressScope(messages []types.Message) (string, bool) {
-	if len(messages) == 0 {
-		return "", false
-	}
-	s, ok := messages[len(messages)-1].Content.(string)
-	if !ok {
-		return "", false
-	}
-	return types.CompressScopeOf(s)
+// isCompress 这次请求是不是压缩轮（判据是 system，见 types.IsCompressRequest）。
+// 旧实现按末条消息的 "[压缩:history]" 前缀分流；2026-12-13 请求形状重做后那个前缀
+// 不存在了，scope 也不再出现在请求里。
+func (f *FakeLLM) isCompress(messages []types.Message) bool {
+	return types.IsCompressRequest(messages)
 }
 
 func fakeUsage() types.Usage {
@@ -118,21 +115,21 @@ func (f *FakeLLM) buildResponse(step FakeStep) *types.Response {
 }
 
 // compressResponse 压缩请求响应（按 scope 取步骤；无 scope 匹配时退回任意 compress 步骤）
-func (f *FakeLLM) compressResponse(scope string) *types.Response {
-	step, ok := findCompressStep(f.steps, scope)
-	text := fmt.Sprintf("[压缩:%s] FakeLLM 压缩总结（保留关键信息，长度可控）", scope)
+func (f *FakeLLM) compressResponse() *types.Response {
+	step, ok := findCompressStep(f.steps)
+	text := "FakeLLM 压缩总结（保留关键信息，长度可控）"
 	if ok && step.Text != "" {
 		text = step.Text
 	}
-	return &types.Response{Content: text, FinishReason: types.StringPtr("stop"), Usage: fakeUsage()}
+	// Reasoning 默认就是 nil —— 新压缩请求关了思考，正常不该带出思考；带上它只为
+	// 那几条"客户端不支持关思考时思考也不计入正文"的守卫测试。
+	return &types.Response{Content: text, ReasoningContent: step.Reasoning,
+		FinishReason: types.StringPtr("stop"), Usage: fakeUsage()}
 }
 
-func findCompressStep(steps []FakeStep, scope string) (FakeStep, bool) {
-	for _, s := range steps {
-		if s.Type == "compress" && s.Scope == scope {
-			return s, true
-		}
-	}
+// findCompressStep 取脚本里下一条压缩步。FakeStep.Scope 自 2026-12-13 起不参与匹配
+// （请求里已经没有 scope 可对照），只作夹具里的可读性标注。
+func findCompressStep(steps []FakeStep) (FakeStep, bool) {
 	for _, s := range steps {
 		if s.Type == "compress" {
 			return s, true
@@ -162,22 +159,32 @@ func (f *FakeLLM) Complete(ctx context.Context, messages []types.Message, tools 
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.Requests = append(f.Requests, deepCopyMessages(messages))
-	if scope, ok := f.compressScope(messages); ok {
-		return f.compressResponse(scope), nil
+	if f.isCompress(messages) {
+		return f.compressResponse(), nil
 	}
 	return f.buildResponse(f.nextStep()), nil
 }
 
 // CompleteStream 流式：按 4 字符一块发 reasoning → content 增量（模拟 llama.cpp 行为），
 // 返回与 Complete 一致的聚合响应。ctx cancel → 立即抛错（模拟客户端断连）。
+// CompleteStreamNoThinking 实现 llm.NoThinkStreamer。走的是同一条路径（夹具不生成真实
+// 请求体，"关思考"的线上证据由 internal/llm 那边的 wire 测试钉），这里只把"调用方确实
+// 走了这条"记成计数。
+func (f *FakeLLM) CompleteStreamNoThinking(ctx context.Context, messages []types.Message, onDelta func(types.Delta), idleMs int) (*types.Response, error) {
+	f.mu.Lock()
+	f.NoThinkingCalls++
+	f.mu.Unlock()
+	return f.CompleteStream(ctx, messages, nil, onDelta, idleMs)
+}
+
 func (f *FakeLLM) CompleteStream(ctx context.Context, messages []types.Message, tools []types.ToolSpec, onDelta func(types.Delta), idleMs int) (*types.Response, error) {
 	// 压缩请求委托给 Complete（保持既有 FakeLLM 压缩行为 + 单次记录）。
 	// 判断放在 Requests 记录之前：压缩请求只由 Complete 记一次，避免 CompleteStream
 	// 与 Complete 各记一次 → 破坏 Requests 长度断言（2026-09-01，压缩改流式后）。
-	if scope, ok := f.compressScope(messages); ok {
+	if f.isCompress(messages) {
 		// 压缩请求也走流式：按脚本吐增量（OnDelta → 压缩事件流），响应仍由 Complete 出
 		// （Requests 仍只记一次，既有断言不破）。
-		if step, ok2 := findCompressStep(f.steps, scope); ok2 && onDelta != nil {
+		if step, ok2 := findCompressStep(f.steps); ok2 && onDelta != nil {
 			for _, d := range step.Deltas {
 				onDelta(d)
 			}

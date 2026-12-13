@@ -19,3 +19,10 @@ import (
 type LlmClient interface {
 	CompleteStream(ctx context.Context, messages []types.Message, tools []types.ToolSpec, onDelta func(types.Delta), idleMs int) (*types.Response, error)
 }
+
+// NoThinkStreamer 是 LlmClient 的可选能力：同一条流式路径，但请求里带
+// "这一轮不要生成思考"的开关。只有压缩轮需要它（2026-12-13），主循环不用，
+// 所以不塞进 LlmClient —— 那会强迫每个测试替身都实现一个它不关心的方法。
+type NoThinkStreamer interface {
+	CompleteStreamNoThinking(ctx context.Context, messages []types.Message, onDelta func(types.Delta), idleMs int) (*types.Response, error)
+}
