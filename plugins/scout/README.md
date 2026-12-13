@@ -19,4 +19,5 @@
 | 改了 README / meta.json 搜不到 | `api.md`（reindex）、`corpus-and-scoring.md` |
 | 一个词命中多个条目、分数反常、同名两份 | `corpus-and-scoring.md` |
 | 查询报错、重启后什么都没有 | `build-ops.md`、`api.md` |
-| 返回里出现 missing_keywords | `corpus-and-scoring.md`（必填字段）
+| 返回里出现 missing_keywords | `corpus-and-scoring.md`（必填字段） |
+| 我以前在 scout 上栽过的坑（字段类型不能猜、WalkDir 去重吞条目、别为刷分调词…） | `LESSONS.md` |
