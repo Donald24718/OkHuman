@@ -3,10 +3,9 @@
 //
 //	step {Type:"text", Text}            → 普通回复
 //	step {Type:"tool", Name, Args}      → 发起工具调用
-//	step {Type:"compress", Text, Scope} → 压缩请求的总结输出（由 agent 内部压缩路径触发，
-//	                                       按请求特征区分：messages 末尾以 [压缩:scope] 开头）
-//
-// 2026-09-07 简化：单一压缩场景 scope="history"（取代旧 single/t1/t2）。
+//	step {Type:"compress", Text}        → 压缩请求的总结输出：按请求形状分流（system 正文等于
+//	                                       types.CompressSystemPrompt 才算压缩轮），按调用顺序取走
+//	                                       下一个压缩步骤；没有压缩步骤时用默认正文。
 package llm
 
 import (

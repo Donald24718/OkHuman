@@ -259,7 +259,8 @@ func unsubscribeByID[T any](l []listener[T], id int) []listener[T] {
 	return out
 }
 
-// Compose 组装发给 LLM 的消息（主循环与压缩请求共用 → 前缀逐 token 一致）
+// Compose 组装发给主循环的消息。压缩请求不走这里（它自建三条消息，见 CompressOnce），
+// 所以两次请求之间没有共享前缀、KV 缓存不互相复用 —— 别按"前缀一致"理解。
 func (m *Manager) Compose() []types.Message {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -441,6 +442,8 @@ func (m *Manager) doCompress(batch []types.RawEntry) (out compressOutcome) {
 	//   这两种都不重试（第六轮按主人"别为罕见情况加代码"把"传输重试一次"删了）：自动路径
 	//   下一条消息本来就会再来一次，手动路径把原因说清就够。
 	var res *CompressResult
+	// noText 是**累计**计数：传输失败/取消不把它清零（三种失败各算各的账，见上面的分类）。
+	// 所以给人看的文案一律说"累计"、不说"连续"（2026-12-13 小黑 低危 5）。
 	var noText int
 	// attempt 在循环外声明：成功那一轮的轮号要写进埋点（第 1 成就写 1，第 3 成才写 3）。
 	attempt := 0
@@ -483,10 +486,10 @@ func (m *Manager) doCompress(batch []types.RawEntry) (out compressOutcome) {
 				m.mu.Lock()
 				changed := m.hardTruncateLocked(recordPath, keepWin)
 				m.mu.Unlock()
-				note := fmt.Sprintf("连续 %d 次没有正文（最后一次：%s）：已放弃 LLM 压缩，改为硬截断（没有生成总结）", maxNoTextAttempts, why)
+				note := fmt.Sprintf("累计 %d 次没有正文（最后一次：%s）：已放弃 LLM 压缩，改为硬截断（没有生成总结）", maxNoTextAttempts, why)
 				if !changed {
 					// 数字在压缩事件里（那条带会话条数与字符数），这里不重复取快照
-					note = fmt.Sprintf("连续 %d 次没有正文（最后一次：%s），但按 context.hard_trunc_chars 已裁无可裁：会话与摘要窗都未改动", maxNoTextAttempts, why)
+					note = fmt.Sprintf("累计 %d 次没有正文（最后一次：%s），但按 context.hard_trunc_chars 已裁无可裁：会话与摘要窗都未改动", maxNoTextAttempts, why)
 				}
 				if changed {
 					// Z-2/Z-3：会话被裁短了，盘上得跟上（SyncState 那条路径是先落盘后压缩，
@@ -504,7 +507,7 @@ func (m *Manager) doCompress(batch []types.RawEntry) (out compressOutcome) {
 				return out
 			}
 		}
-		m.emit(scope, fmt.Sprintf("压缩第 %d 次没拿到正文（%s）：重试", attempt, why), "", false, beforeChars, nil)
+		m.emit(scope, fmt.Sprintf("本轮第 %d 次尝试没拿到正文（%s）：重试", attempt, why), "", false, beforeChars, nil)
 	}
 	m.mu.Lock()
 	// 到这里不校验 batch 与会话的对应关系：batch 是调用方在 changeMu 下从同一份 Messages
@@ -611,9 +614,6 @@ func (m *Manager) llmLocked() llm.LlmClient {
 	return m.llm
 }
 
-// CompressNow 手动压缩（WebUI「手动压缩上下文」按钮）：不等 token 阈值，按
-// keep_recent_chars 预算把最旧一批交给 LLM 压成 summary——与 maybeCompress 同
-// 一套分批口径与同一条压缩路径，只是触发由人做。返回 (说明, 是否真的压了)。
 // keepWindowLocked 从最新往前累积、不超过 keep_recent_chars 的最大条数（至少 1 条）。
 // 调用方需持 m.mu。自动压缩与手动 /compress 原本各写一遍同样的循环，两处边界一改
 // 就会只改一边（2026-11-12 归并）。
@@ -635,6 +635,9 @@ func (m *Manager) keepWindowLocked() int {
 	return keep
 }
 
+// CompressNow 手动压缩（WebUI「手动压缩上下文」按钮）：不等 token 阈值，按
+// keep_recent_chars 预算把最旧一批交给 LLM 压成 summary——与 maybeCompress 同一套
+// 分批口径与同一条压缩路径，只是触发由人做。返回 (说明, 是否真的压了)。
 // 持 changeMu 与在飞 run 的 AddMessage 串行；server 侧另有一道"run 进行中拒绝"
 // 的闸（避免在 run 中途换掉会话结构）。
 func (m *Manager) CompressNow() (string, bool) {
@@ -745,7 +748,7 @@ func (m *Manager) hardTruncateLocked(recordPath string, keepWin int) bool {
 	}
 	m.session.Messages = withoutStateEntries(m.session.Messages) // 同上：留下的状态项会与快照重复
 	m.refreshStateSnapshotLocked()                               // 硬截断同样裁掉了状态项：按注册表补回快照
-	m.emitLocked("history", fmt.Sprintf("连续 %d 次无正文 → 硬截断保留最近 %d 字符（丢弃 %d 条，完整记录 %s）%s", maxNoTextAttempts, acc, n-keep, recordPath, sumLost), ref, false, before, nil)
+	m.emitLocked("history", fmt.Sprintf("累计 %d 次无正文 → 硬截断保留最近 %d 字符（丢弃 %d 条，完整记录 %s）%s", maxNoTextAttempts, acc, n-keep, recordPath, sumLost), ref, false, before, nil)
 	return true
 }
 

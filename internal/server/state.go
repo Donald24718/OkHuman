@@ -22,16 +22,10 @@ import (
 func (a *AgentState) CM() *ctxmgr.Manager { return a.rt.Load().CM }
 
 // Agent 当前 agent 运行时（/reset 后指向新实例）
-
-// Agent 当前 agent 运行时（/reset 后指向新实例）
 func (a *AgentState) Agent() *agent.Agent { return a.rt.Load().Agent }
 
 // BG 当前后台编排器（/reset 后指向新实例）
-
-// BG 当前后台编排器（/reset 后指向新实例）
 func (a *AgentState) BG() *background.BackgroundOrchestrator { return a.rt.Load().BG }
-
-// roundBuf 轮次事件缓冲（重放用）
 
 // roundBuf 轮次事件缓冲（重放用）
 type roundBuf struct {
