@@ -150,18 +150,9 @@ func (ap *App) handleStatus(w http.ResponseWriter, r *http.Request) {
 	doom := lastN(a.DoomLog, 10)
 	a.logMu.Unlock()
 
-	summaries := make([]map[string]interface{}, 0, len(sess.Summaries))
-	for _, sm := range sess.Summaries {
-		summaries = append(summaries, map[string]interface{}{
-			"chars":      textutil.UTF16Len(sm.Content),
-			"orig_chars": sm.OrigChars,
-			"truncated":  sm.Truncated,
-			"count":      sm.Count,
-			"created_at": sm.CreatedAt,
-			"preview":    textutil.UTF16Slice(sm.Content, 120),
-		})
-	}
-
+	// 曾经这里还自己拼一份顶层 "summaries"（chars/preview/…）。前端读的是 context.summaries
+	// （由 ctxmgr.ContextStatsOf 生成，键更全、含 record_file），这份没人读 → 删
+	// （2026-12-13 第六轮；同一份形状两处各拼一遍迟早漂移）。
 	// raw_tail：末 5 条消息（chars/preview 口径与 TS 一致）
 	msgs := sess.Messages
 	from := len(msgs) - 5
@@ -223,7 +214,6 @@ func (ap *App) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"compress":    compress,
 		"doom":        doom,
 		"backgrounds": bgs,
-		"summaries":   summaries,
 		"raw_tail":    rawTail,
 	})
 }

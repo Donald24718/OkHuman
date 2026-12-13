@@ -5,6 +5,7 @@
 package server
 
 import (
+	ctxmgr "okhuman/internal/context"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -120,4 +121,61 @@ func projectRoot(t *testing.T) string {
 		t.Fatal(err)
 	}
 	return filepath.Join(filepath.Dir(filepath.Dir(p)))
+}
+
+// TestWebUISummaryFields 摘要列表在前端有两处渲染（/history 的"历史总结"、/status 的上下文卡片），
+// 它们读的 sm.* 必须是对应端点真发的键。这条是 小K 抓 forced/rounds 之后补的第三面：
+// 那两条守卫只覆盖压缩事件与压缩日志，摘要列表一直没被覆盖过。
+func TestWebUISummaryFields(t *testing.T) {
+	root := projectRoot(t)
+	chatSrc := readSource(t, filepath.Join(root, "internal", "server", "handlers_chat.go"))
+	html := readSource(t, filepath.Join(root, "webui", "index.html"))
+	for _, c := range []struct {
+		what      string // 端点
+		handlerAt string // 后端处理函数的定位串
+		frontAt   string // 前端渲染块的定位串
+	}{
+		{"/history", "func (ap *App) handleHistory", "历史总结 ${i + 1}/"},
+		{"/status context（SummaryStat）", "func (ap *App) handleStatus", "(s.context.summaries || [])"},
+	} {
+		i := strings.Index(chatSrc, c.handlerAt)
+		if i < 0 {
+			t.Fatalf("%s：找不到后端处理函数，这个守卫要跟着改", c.what)
+		}
+		next := strings.Index(chatSrc[i+1:], "\nfunc ")
+		if next < 0 {
+			next = len(chatSrc) - i - 1
+		}
+		sent := map[string]bool{}
+		for _, m := range regexp.MustCompile(`"([a-z_][a-z_0-9]*)"\s*:`).FindAllStringSubmatch(chatSrc[i:i+next], -1) {
+			sent[m[1]] = true
+		}
+		if strings.HasPrefix(c.what, "/status") {
+			// /status 的 context.summaries 不在这里拼，是 ctxmgr.ContextStatsOf 产的 []SummaryStat
+			rt := reflect.TypeOf(ctxmgr.SummaryStat{})
+			for k := 0; k < rt.NumField(); k++ {
+				if tag := strings.Split(rt.Field(k).Tag.Get("json"), ",")[0]; tag != "" {
+					sent[tag] = true
+				}
+			}
+		}
+		if len(sent) < 5 {
+			t.Fatalf("%s：只从后端取到 %d 个键，取法失效", c.what, len(sent))
+		}
+		j := strings.Index(html, c.frontAt)
+		if j < 0 {
+			t.Fatalf("%s：找不到前端摘要渲染（%s），这个守卫要跟着改", c.what, c.frontAt)
+		}
+		used := 0
+		for _, m := range regexp.MustCompile(`\bsm\.([a-z_][a-z_0-9]*)`).FindAllStringSubmatch(html[j:j+900], -1) {
+			used++
+			if !sent[m[1]] {
+				t.Errorf("%s：前端读了摘要列表里没有的键 sm.%s（后端只发这些：%s）",
+					c.what, m[1], strings.Join(keysOf(sent), " "))
+			}
+		}
+		if used < 4 {
+			t.Fatalf("%s：只核到 %d 个前端字段引用，多半是渲染变了", c.what, used)
+		}
+	}
 }
