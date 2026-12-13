@@ -43,6 +43,9 @@ type FakeLLM struct {
 	NoThinkingCalls int
 	ChunkDelayMS    int // 流式增量间隔 ms（测试可调，默认 0 = 立即）
 	PreDelayMS      int // 首块前延迟 ms（模拟真实 LLM prefill/思考耗时，测试可调，默认 0）
+	// lastCompress：压缩步骤用完时重复它（见 findCompressStep）
+	lastCompress    FakeStep
+	hasLastCompress bool
 }
 
 // NewFakeLLM 新建
@@ -116,7 +119,7 @@ func (f *FakeLLM) buildResponse(step FakeStep) *types.Response {
 
 // compressResponse 压缩请求响应（按 scope 取步骤；无 scope 匹配时退回任意 compress 步骤）
 func (f *FakeLLM) compressResponse() *types.Response {
-	step, ok := findCompressStep(f.steps)
+	step, ok := f.findCompressStep()
 	text := "FakeLLM 压缩总结（保留关键信息，长度可控）"
 	if ok && step.Text != "" {
 		text = step.Text
@@ -129,8 +132,29 @@ func (f *FakeLLM) compressResponse() *types.Response {
 
 // findCompressStep 取脚本里下一条压缩步。FakeStep.Scope 自 2026-12-13 起不参与匹配
 // （请求里已经没有 scope 可对照），只作夹具里的可读性标注。
-func findCompressStep(steps []FakeStep) (FakeStep, bool) {
-	for _, s := range steps {
+// findCompressStep 按调用顺序取**下一个**压缩步骤（2026-12-13 小黑：原来恒取第一个，
+// 于是"每次压缩返回不同正文"的夹具其实每次都产同一句，摘要窗口把丢弃方向做反了也测不出）。
+// 取走的语义与 nextStep 一致：用过就没了；没有压缩步骤时调用方用默认正文（非空）。
+func (f *FakeLLM) findCompressStep() (FakeStep, bool) {
+	for i, st := range f.steps {
+		if st.Type == "compress" {
+			f.steps = append(f.steps[:i:i], f.steps[i+1:]...)
+			f.lastCompress, f.hasLastCompress = st, true
+			return st, true
+		}
+	}
+	// 步骤用完：重复最后一步，而不是退回通用占位正文。旧夹具大多只给一条压缩步骤，
+	// 而一次测试里往往压不止一次 —— 换掉正文会让它们测的不是自己写的那个正文。
+	if f.hasLastCompress {
+		return f.lastCompress, true
+	}
+	return FakeStep{}, false
+}
+
+// peekCompressStep 同上不取走：流式增量要先用这一步吐出去，响应仍由 Complete 出，
+// 一次请求只能消耗一个步骤（否则第二次就拿到默认正文了）。
+func (f *FakeLLM) peekCompressStep() (FakeStep, bool) {
+	for _, s := range f.steps {
 		if s.Type == "compress" {
 			return s, true
 		}
@@ -184,7 +208,7 @@ func (f *FakeLLM) CompleteStream(ctx context.Context, messages []types.Message, 
 	if f.isCompress(messages) {
 		// 压缩请求也走流式：按脚本吐增量（OnDelta → 压缩事件流），响应仍由 Complete 出
 		// （Requests 仍只记一次，既有断言不破）。
-		if step, ok2 := findCompressStep(f.steps); ok2 && onDelta != nil {
+		if step, ok2 := f.peekCompressStep(); ok2 && onDelta != nil {
 			for _, d := range step.Deltas {
 				onDelta(d)
 			}

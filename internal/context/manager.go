@@ -331,7 +331,7 @@ func (m *Manager) maybeCompress() {
 }
 
 // DumpSessionRecord 把当前会话全文落盘到 session-records/（与压缩存档同一命名口径
-// ctx-<会话号>-<时间戳>-seq<N>.txt），返回 (路径, 消息条数)；空会话不落盘返回 ("", 0)。
+// ctx-<会话号>-<时间戳>.txt），返回 (路径, 消息条数)；空会话不落盘返回 ("", 0)。
 // 用途：重置会话前保住旧会话原文——重置整体换掉 Manager，除压缩存档外旧会话无处可寻。
 // 只读会话不改结构，故与任何路径都安全（持 mu 快照写文件）。
 // 返回第三个值 = 写失败原因：那是旧会话原文除压缩存档外**唯一**的全文存档，
@@ -365,8 +365,7 @@ func (m *Manager) estimateTotalLocked() int {
 	return t
 }
 
-// doCompress 压缩 = 当前主循环完整前缀（含全部待压缩内容）+ 末尾一条压缩轮指令。
-// 前缀不变时重发同一请求，KV 前缀仍能命中。
+// doCompress 一次压缩的完整流程（选批 → 转写 → 请求 → 提交）。
 // 2026-11-05 语义：一次压缩只覆盖 batch（已有摘要与保留的最近原文不进新摘要，
 // 指令里明确划定范围），产出正文按 cfg.SummaryMaxChars 硬截断，然后 append 进
 // 摘要窗口；窗口超过 cfg.KeepSummaries 就从头部丢弃（不级联合并）。
@@ -529,6 +528,8 @@ func (m *Manager) doCompress(batch []types.RawEntry) compressOutcome {
 	}
 	m.lastSummaryPath = summaryPath
 	entry := types.SummaryEntry{Content: body, CreatedAt: time.Now().UnixMilli(),
+		// Count = 本次从会话里移除的条数（含被滤掉、不进转写的状态注入项）——
+		// 注入头"覆盖 N 条"说的是被裁范围，不是转写条数（2026-12-13 小黑 低危 7）。
 		Count: len(batch), OrigChars: origChars, Truncated: truncated,
 		SummaryFile: summaryPath, RecordFile: recordPath}
 	m.session.Summaries = append(m.session.Summaries, entry)
@@ -779,7 +780,7 @@ func (m *Manager) writeCompressTrace(attempt int, outcome string, sessionNo, bat
 }
 
 // writeSessionRecordLocked 生成会话完整记录（recordDir/session-records/
-// ctx-<会话号>-<时间戳>-seq<N>.txt，持锁调用）。内容 = 落盘时刻的完整会话
+// ctx-<会话号>-<时间戳>.txt，持锁调用）。内容 = 落盘时刻的完整会话
 // （system 提示词 + summary + 全部消息原文）。
 // reason 只进文件头标明触发场景："压缩"（自动/手动压缩前，防细节丢失）与
 // "重置会话"（2026-10-18：重置会整体换掉 Manager，旧会话原文除压缩存档外无处可寻
@@ -855,7 +856,10 @@ func imgSuffix(nImg int) string {
 	return ""
 }
 
-// emit 广播压缩事件（after_chars = text 长度；thinking 可空）
+// emit 广播压缩事件。AfterChars 是**压缩后会话的字符总数**（持锁现算），不是总结正文
+// 长度 —— 两处读者（WebUI 徽章、/status 卡片）显示的都是"before → after"，用正文长度
+// 就会画出"500KB → 100B"这种像上下文被清空的东西（2026-12-13 小黑 低危 6）。
+// 没改动会话的路径（重试/取消）before==after，这才是实话。thinking 可空。
 // emit 广播压缩事件（非持锁路径调用）
 func (m *Manager) emit(scope, detail, text string, truncated bool, beforeChars int, thinking *string) {
 	m.mu.Lock()
@@ -869,7 +873,7 @@ func (m *Manager) emitLocked(scope, detail, text string, truncated bool, beforeC
 		Scope:       scope,
 		Detail:      detail,
 		BeforeChars: beforeChars,
-		AfterChars:  textutil.UTF16Len(text),
+		AfterChars:  sessionChars(m.session, m.est),
 		Truncated:   truncated,
 		Window:      m.cfg.KeepSummaries,
 		Text:        text,
