@@ -65,8 +65,14 @@ func TestCompressRequestShape(t *testing.T) {
 	if len(req) != 3 {
 		t.Fatalf("压缩请求必须是 system + 转写 + 要求 三条，实际 %d 条", len(req))
 	}
-	if req[0].Role != "system" || types.AsString(req[0].Content) != types.CompressSystemPrompt {
-		t.Fatalf("system 必须只有那一句，实际 role=%q content=%q", req[0].Role, types.AsString(req[0].Content))
+	sys := types.AsString(req[0].Content)
+	if req[0].Role != "system" || sys != types.CompressSystemPrompt {
+		t.Fatalf("system 必须只有那一句，实际 role=%q content=%q", req[0].Role, sys)
+	}
+	// 只比对共享常量不够：有人往那句里加东西（主循环的规矩、示例、换行）时，常量比对
+	// 仍然相等。这里钉的是形状本身 —— 一句、短、无换行。
+	if strings.Contains(sys, "\n") || len([]rune(sys)) > 60 {
+		t.Errorf("system 必须是单独一句短句，实际 %d 字：%q", len([]rune(sys)), sys)
 	}
 	if req[1].Role != "user" || !strings.Contains(types.AsString(req[1].Content), "原始那句话") {
 		t.Fatalf("第二条必须是转写本体：%q", types.AsString(req[1].Content))
