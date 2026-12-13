@@ -408,7 +408,7 @@ func (m *Manager) doCompress(batch []types.RawEntry) compressOutcome {
 		m.emitLocked("history", note, "", false, beforeChars, nil)
 		m.mu.Unlock()
 		m.emitPersist()
-		return compressOutcome{keepWin: m.cfg.KeepRecentChars, Note: note, Changed: true}
+		return compressOutcome{keepWin: m.cfg.KeepSummaries, Note: note, Changed: true}
 	}
 	transcript := Transcript(withoutStateEntries(batch))
 	transcriptChars := textutil.UTF16Len(transcript)
@@ -477,6 +477,16 @@ func (m *Manager) doCompress(batch []types.RawEntry) compressOutcome {
 				if !changed {
 					// 数字在压缩事件里（那条带会话条数与字符数），这里不重复取快照
 					note = fmt.Sprintf("连续 %d 次没有正文，但按 context.hard_trunc_chars 已裁无可裁：会话与摘要窗都未改动", maxNoText)
+				}
+				if changed {
+					// Z-2/Z-3：会话被裁短了，盘上得跟上（SyncState 那条路径是先落盘后压缩，
+					// 整个 LLM 往返期间成果都裸着，这里补一次就盖住两条路）。
+					m.emitPersist()
+					// 降级要能直接数出来：以前只能靠"数第三条 no_text"反推（小和 L-6）。
+					// 这一行不是模型尝试：attempt 位填尝试次数，outcome 说明真实动作。
+					if terr := m.writeCompressTrace(noText, "hard_truncate", sessionNo, len(batch), transcriptChars, res, nil); terr != nil {
+						note += "；埋点写入失败：" + terr.Error()
+					}
 				}
 				return compressOutcome{keepWin: keepWin, Changed: changed, Summarized: false, Note: addTraceErr(note)}
 			}
@@ -558,6 +568,10 @@ func (m *Manager) doCompress(batch []types.RawEntry) compressOutcome {
 		detail += "；埋点写入失败：" + e.Error()
 	}
 	m.emit(scope, detail, body, truncated, beforeChars, res.Thinking)
+	// 会话已被改写（旧原文移出、总结进窗口），必须立刻通知落盘（2026-12-13 小影/小和 Z-2）：
+	// emitPersist 原本只在 AddMessage / 状态层路径上有，手动 /compress 之后没有任何写入，
+	// 盘上仍是压缩前的会话 —— 这时重启，这次压缩白做（旧会话原样恢复，原文不丢）。
+	m.emitPersist()
 	return compressOutcome{keepWin: keepWin, Changed: true, Summarized: true}
 }
 
@@ -721,7 +735,7 @@ func (m *Manager) recordTsLocked() string {
 // writeSummaryFileLocked 压缩后总结文本落盘（2026-09-25）：
 // recordDir/session-summaries/<同名基座>.summary.txt（持锁调用）。与 session-records/
 // 存档不同文件夹、同名基座成对：总结供快速回忆任务轨迹（时间线/关键实体/完成状态），
-// 存档供按需抓回被压掉的细节。文件头带元信息（会话号/生成时间/轮数/前后字数/配对存档）。
+// 存档供按需抓回被压掉的细节。文件头带会话号/生成时间/触发原因，已有的每条历史总结另起一段。
 func (m *Manager) writeSummaryFileLocked(ts, text string, origChars int, truncated bool, beforeChars int, recordPath string) (string, error) {
 	iso := time.Now().UTC().Format("2006-01-02T15:04:05.000Z")
 	truncNote := "否"
@@ -793,8 +807,14 @@ func (m *Manager) writeSessionRecordLocked(ts, reason string) (string, error) {
 	var lines []string
 	lines = append(lines, fmt.Sprintf("# 会话完整记录 会话号=%d 生成=%s 触发=%s（单实例：agent 由落盘目录 okhuman-<port>/ 标识）", m.sessionNo, iso, reason))
 	for i, sm := range m.session.Summaries {
-		lines = append(lines, "", fmt.Sprintf("## 历史总结 %d/%d（覆盖 %d 条，生成于 %s，硬截断=%v）",
-			i+1, len(m.session.Summaries), sm.Count,
+		// Count=0 只可能来自旧版留下的占位条目（现在裁不动就不写条目了）。注入头与前端
+		// 都对它做了守卫，这里也别说"覆盖 0 条"这种自相矛盾的话（小和 L-4）。
+		cover := fmt.Sprintf("覆盖 %d 条", sm.Count)
+		if sm.Count <= 0 {
+			cover = "未裁任何消息（旧版占位条目）"
+		}
+		lines = append(lines, "", fmt.Sprintf("## 历史总结 %d/%d（%s，生成于 %s，硬截断=%v）",
+			i+1, len(m.session.Summaries), cover,
 			time.UnixMilli(sm.CreatedAt).UTC().Format("2006-01-02 15:04 UTC"), sm.Truncated), "", sm.Content, "")
 	}
 	lines = append(lines, "## 系统提示词", "", m.systemPrompt, "")

@@ -6,6 +6,7 @@ package context
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 
@@ -19,9 +20,10 @@ import (
 // 计数器是必要的：新判据下"报错/空闲超时/空正文"是同一件事，必须能证明**真的重试满
 // 3 次**才硬截断，而不是只试一次就放弃。
 type stubCompressClient struct {
-	err   error
-	texts []string // 第 n 次调用返回第 n 条；耗尽后重复最后一条
-	calls int
+	err       error
+	texts     []string // 第 n 次调用返回第 n 条；耗尽后重复最后一条
+	reasoning string   // 非空则每次响应都带这段"思考"
+	calls     int
 }
 
 func (c *stubCompressClient) CompleteStream(context.Context, []types.Message, []types.ToolSpec, func(types.Delta), int) (*types.Response, error) {
@@ -37,7 +39,12 @@ func (c *stubCompressClient) CompleteStream(context.Context, []types.Message, []
 		}
 		text = c.texts[i]
 	}
-	return &types.Response{Content: text}, nil
+	resp := &types.Response{Content: text}
+	if c.reasoning != "" {
+		r := c.reasoning
+		resp.ReasoningContent = &r
+	}
+	return resp, nil
 }
 
 func compressFixture(t *testing.T, client llm.LlmClient) *Manager {
@@ -86,14 +93,16 @@ func TestCompressNowRetriesThreeTimesThenHardTruncates(t *testing.T) {
 	if len(sums) != 1 || !strings.Contains(sums[0].Content, "完整会话原文已存档") {
 		t.Fatalf("降级必须留下带存档指针的占位，实际 %d 条：%+v", len(sums), sums)
 	}
-	// 埋点：3 行，都记着没正文。新实现只有一条判据，没这几行就无从核对。
+	// 埋点：三次尝试各一行 no_text，外加一行 hard_truncate —— 降级率要能直接数出来，
+	// 不该靠"数第三条 no_text"反推（2026-12-13 小和 L-6）。
 	lines := traceLines(t, dir)
-	if len(lines) != 3 {
-		t.Fatalf("埋点应每次尝试各一行，实际 %d 行：%v", len(lines), lines)
+	if len(lines) != 4 {
+		t.Fatalf("埋点应是 3×no_text + 1×hard_truncate，实际 %d 行：%v", len(lines), lines)
 	}
-	for _, l := range lines {
-		if !strings.Contains(l, "\"outcome\":\"no_text\"") || !strings.Contains(l, "\"attempt\":") {
-			t.Errorf("埋点行缺字段：%s", l)
+	want := []string{"no_text", "no_text", "no_text", "hard_truncate"}
+	for i, l := range lines {
+		if !strings.Contains(l, fmt.Sprintf(`"outcome":"%s"`, want[i])) || !strings.Contains(l, `"attempt":`) {
+			t.Errorf("第 %d 行埋点不对：期望 outcome=%s，实际 %s", i+1, want[i], l)
 		}
 	}
 }
@@ -289,6 +298,11 @@ func TestCompressNowNoRoomChangesNothing(t *testing.T) {
 	if len(lines) != 3 {
 		t.Fatalf("三次无正文都要记：%d 行", len(lines))
 	}
+	for _, l := range lines {
+		if strings.Contains(l, "hard_truncate") {
+			t.Errorf("什么都没裁，不该记降级行：%s", l)
+		}
+	}
 }
 
 // TestCompressEventReportsSessionChars：压缩事件的 Before/After 是**会话**字符数。
@@ -319,5 +333,71 @@ func TestCompressEventReportsSessionChars(t *testing.T) {
 	}
 	if after >= before {
 		t.Fatalf("压缩后会话应更短：%d → %d", before, after)
+	}
+}
+
+// TestCompressNowPersistsSession：压缩改了会话必须马上通知落盘（2026-12-13 小影）。
+// 之前只有 AddMessage / 状态层路径 emitPersist，手动 /compress 之后没有任何写入 ——
+// 盘上仍是压缩前的会话，这时重启，这次压缩白做（旧会话原样恢复）。
+func TestCompressNowPersistsSession(t *testing.T) {
+	client := &stubCompressClient{texts: []string{"这段总结应当被落盘"}}
+	m := compressFixture(t, client)
+	var got []*types.SessionState
+	m.AddPersistListener(func(s *types.SessionState) { got = append(got, s) })
+	if _, changed := m.CompressNow(); !changed {
+		t.Fatal("这次应当成功")
+	}
+	if len(got) == 0 {
+		t.Fatal("压缩改了会话，但没通知落盘（重启后这次压缩会丢）")
+	}
+	last := got[len(got)-1]
+	if len(last.Summaries) != 1 || last.Summaries[0].Content != "这段总结应当被落盘" {
+		t.Fatalf("落盘快照里没有这次的总结：%+v", last.Summaries)
+	}
+}
+
+// 硬截断同样改了会话（旧原文被移出，只剩存档指针），也要落盘。
+func TestHardTruncatePersistsSession(t *testing.T) {
+	client := &stubCompressClient{} // 永不给正文 → 3 次后硬截断
+	m := compressFixture(t, client)
+	before := len(m.Session().Messages)
+	var got []*types.SessionState
+	m.AddPersistListener(func(s *types.SessionState) { got = append(got, s) })
+	if _, changed := m.CompressNow(); !changed {
+		t.Fatal("硬截断应当报已改动")
+	}
+	if len(got) == 0 {
+		t.Fatalf("会话被裁短却没通知落盘（原来 %d 条）", before)
+	}
+	if n := len(got[len(got)-1].Messages); n >= before {
+		t.Fatalf("落盘快照应当是裁短后的会话：原 %d 条，快照 %d 条", before, n)
+	}
+}
+
+// TestCompressReasoningIsNeverTheSummary：判据只认正文，且思考永远不进总结。
+// 模型把过程写在思考里、正文是一句普通文字（不是 JSON、也不长得像工具调用）→ 必须
+// 一次就成，不许按格式怀疑它（2026-12-13 主人把"认出工具调用文本"那条判据删掉了；
+// 小影 的审计锁的就是这半条）。
+func TestCompressReasoningIsNeverTheSummary(t *testing.T) {
+	client := &stubCompressClient{
+		texts:     []string{"时间线：先跑了 ALPHA，再跑了 BRAVO。"},
+		reasoning: "先想想这段要压什么……（这段绝不能出现在总结正文里）",
+	}
+	m := compressFixture(t, client)
+	if _, changed := m.CompressNow(); !changed {
+		t.Fatal("正文是一句普通文字也必须算成功")
+	}
+	if client.calls != 1 {
+		t.Fatalf("一次就该成，实际调了 %d 次", client.calls)
+	}
+	sums := m.Session().Summaries
+	if len(sums) != 1 {
+		t.Fatalf("摘要窗口应有 1 条，实际 %d", len(sums))
+	}
+	if !strings.Contains(sums[0].Content, "ALPHA") {
+		t.Fatalf("总结正文不对：%q", sums[0].Content)
+	}
+	if strings.Contains(sums[0].Content, "先想想") {
+		t.Fatalf("思考混进了总结正文：%q", sums[0].Content)
 	}
 }
