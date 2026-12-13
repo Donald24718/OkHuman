@@ -564,8 +564,8 @@ func (m *Manager) doCompress(batch []types.RawEntry) (out compressOutcome) {
 	}
 	out.summaryPath = summaryPath
 	entry := types.SummaryEntry{Content: body, CreatedAt: time.Now().UnixMilli(),
-		// Count = 本次从会话里移除的条数（含被滤掉、不进转写的状态注入项）——
-		// 注入头"覆盖 N 条"说的是被裁范围，不是转写条数（2026-12-13 小黑 低危 7）。
+		// Count = 这条总结覆盖的条数 = 进转写的条数，不含被滤掉的状态注入项（它们的内容
+		// 由快照承载，不在这条总结里）。TestCompressCountExcludesStateEntries 钉着这个方向。
 		Count: len(transcriptEntries), OrigChars: origChars, Truncated: truncated,
 		SummaryFile: summaryPath, RecordFile: recordPath}
 	dropped := m.appendSummaryLocked(entry, keepWin)
@@ -581,11 +581,13 @@ func (m *Manager) doCompress(batch []types.RawEntry) (out compressOutcome) {
 		detail += "，总结文本已落盘"
 	}
 	for _, d := range dropped {
-		cover := fmt.Sprintf("覆盖 %d 条", d.Count)
-		if d.Count <= 0 {
-			cover = "未裁任何消息（旧版占位条目）" // 与注入头、前端同一守卫（小鲸 低危 7）
+		// 没有 Count（11-30 版落的盘里没这个键）就不写这段：写"未裁任何消息"对那些真摘要
+		// 是假话（2026-12-13 小K 中危 1）。口径与注入头 RenderSummary、前端一致。
+		cover := ""
+		if d.Count > 0 {
+			cover = fmt.Sprintf("覆盖 %d 条、", d.Count)
 		}
-		detail += fmt.Sprintf("\n丢弃最旧一条（超出窗口）：%s、%d 字符，文本 %s，原文 %s",
+		detail += fmt.Sprintf("\n丢弃最旧一条（超出窗口）：%s%d 字符，文本 %s，原文 %s",
 			cover, d.OrigChars, d.SummaryFile, d.RecordFile)
 	}
 	if e := m.writeCompressTrace(attempt, "ok", sessionNo, len(batch), transcriptChars, res, nil); e != nil {
@@ -742,16 +744,18 @@ func (m *Manager) hardTruncateLocked(recordPath string, keepWin int) bool {
 		return false
 	}
 	m.session.Messages = m.session.Messages[n-keep:]
-	ref := "[完整会话原文已存档：" + recordPath + " —— 上下文压缩失败已硬截断，需要被截掉的细节时用 bash cat/grep 抓回]"
+	ref := "[上下文压缩失败已硬截断。完整会话原文已存档：" + recordPath + " —— 需要被裁掉的细节时用 bash cat/grep 抓回]"
 	if recordPath == "" {
-		ref = "[完整会话原文已存档 —— 上下文压缩失败已硬截断，需要被截掉的细节时用 bash 抓回]"
+		// 连存档都没写成功（磁盘满/只读）：这里不能说"已存档"，否则下一个模型会去读一个
+		// 不存在的路径（2026-12-13 小K 低危 3）。人那侧有 CompressNow 的"全文存档写入失败"。
+		ref = "[上下文压缩失败已硬截断。原文存档也没写成功：被裁掉的原文在盘上没有]"
 	}
 	// 兜底不产生正文（没有 LLM 总结），只留一条带存档指针的条目；它同样受窗口约束。
 	dropped := m.appendSummaryLocked(types.SummaryEntry{
-		// 这里的 Count 是"从会话里移出的条数"（含状态注入项）—— 这条占位指向的是全文
-		// 存档，覆盖范围就是这些原文；LLM 成功那条用的是转写条数（不含状态项），两者
-		// 口径不同是各自的覆盖范围不同，不是笔误（2026-12-13 小黑 低危 7）。
-		Content: ref, CreatedAt: time.Now().UnixMilli(), Count: n - keep,
+		// Count 不填：同一个字段两处口径不同必然漂移（那条填的是进转写的条数）。占位条目
+		// 的覆盖范围由上面的存档路径说，不需要一个还把状态注入项算进去的数字
+		// （2026-12-13 小K 低危 2）。Count=0 时各处一律不写"覆盖 N 条"。
+		Content: ref, CreatedAt: time.Now().UnixMilli(),
 		Truncated: false, RecordFile: recordPath}, keepWin)
 	sumLost := ""
 	if len(dropped) > 0 {
@@ -843,13 +847,14 @@ func (m *Manager) writeSessionRecordLocked(ts, reason string) (string, error) {
 	var lines []string
 	lines = append(lines, fmt.Sprintf("# 会话完整记录 会话号=%d 生成=%s 触发=%s（单实例：agent 由落盘目录 okhuman-<port>/ 标识）", m.sessionNo, iso, reason))
 	for i, sm := range m.session.Summaries {
-		// Count=0 只可能来自旧版留下的占位条目（现在裁不动就不写条目了）。注入头与前端
-		// 都对它做了守卫，这里也别说"覆盖 0 条"这种自相矛盾的话（小和 L-4）。
-		cover := fmt.Sprintf("覆盖 %d 条", sm.Count)
-		if sm.Count <= 0 {
-			cover = "未裁任何消息（旧版占位条目）"
+		// Count 为 0 就没有这个信息（11-30 版落的盘没这个键；硬截断的占位也不填）。
+		// 与注入头/前端同一口径：缺就不写这段，别写"未裁任何消息"这种对真摘要的假话
+		// （2026-12-13 小K 中危 1；原先这句是照小和 L-4 写的，方向对、措辞是断言式的）。
+		cover := ""
+		if sm.Count > 0 {
+			cover = fmt.Sprintf("覆盖 %d 条，", sm.Count)
 		}
-		lines = append(lines, "", fmt.Sprintf("## 历史总结 %d/%d（%s，生成于 %s，硬截断=%v）",
+		lines = append(lines, "", fmt.Sprintf("## 历史总结 %d/%d（%s生成于 %s，硬截断=%v）",
 			i+1, len(m.session.Summaries), cover,
 			time.UnixMilli(sm.CreatedAt).UTC().Format("2006-01-02 15:04 UTC"), sm.Truncated), "", sm.Content, "")
 	}

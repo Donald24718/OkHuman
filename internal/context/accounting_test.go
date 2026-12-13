@@ -110,8 +110,8 @@ func TestHardTruncateTrimsSummaryWindow(t *testing.T) {
 	if n := len(m.session.Summaries); n != 1 {
 		t.Fatalf("窗口只留 %d 条，实得 %d 条", m.cfg.KeepSummaries, n)
 	}
-	if got := m.session.Summaries[0].Count; got != 2 {
-		t.Errorf("留下的应是这次的占位（Count=移出的 2 条），实得 Count=%d", got)
+	if got := m.session.Summaries[0].Count; got != 0 {
+		t.Errorf("硬截断的占位不该填 Count（同一个字段两处口径会漂），实得 %d", got)
 	}
 	if !strings.Contains(detail, "挤出 2 条最旧摘要") {
 		t.Errorf("事件要说清还挤掉了摘要：%s", detail)
