@@ -494,7 +494,7 @@ func (m *Manager) doCompress(batch []types.RawEntry) (out compressOutcome) {
 			noText++
 			if noText >= maxNoText {
 				m.mu.Lock()
-				changed := m.hardTruncateLocked(recordPath)
+				changed := m.hardTruncateLocked(recordPath, keepWin)
 				m.mu.Unlock()
 				note := fmt.Sprintf("连续 %d 次没有正文（最后一次：%s）：已放弃 LLM 压缩，改为硬截断（没有生成总结）", maxNoText, why)
 				if !changed {
@@ -567,13 +567,7 @@ func (m *Manager) doCompress(batch []types.RawEntry) (out compressOutcome) {
 		// 注入头"覆盖 N 条"说的是被裁范围，不是转写条数（2026-12-13 小黑 低危 7）。
 		Count: len(transcriptEntries), OrigChars: origChars, Truncated: truncated,
 		SummaryFile: summaryPath, RecordFile: recordPath}
-	m.session.Summaries = append(m.session.Summaries, entry)
-	dropped := []types.SummaryEntry(nil)
-	if keepWin > 0 && len(m.session.Summaries) > keepWin {
-		k := len(m.session.Summaries) - keepWin
-		dropped = m.session.Summaries[:k]
-		m.session.Summaries = m.session.Summaries[k:]
-	}
+	dropped := m.appendSummaryLocked(entry, keepWin)
 	m.mu.Unlock()
 
 	truncNote := ""
@@ -711,7 +705,21 @@ func isIdleTimeout(err error) bool {
 // 返回值 = 有没有真的改动会话。裁不动（hard_trunc_chars 比整个会话还宽）时返回 false：
 // 那种情况以前也会追加一条占位摘要，等于把 keep_summaries 的格子换成一条"啥也没裁"的
 // 条目，把真摘要挤出去（2026-12-13 小K 的 D2）。
-func (m *Manager) hardTruncateLocked(recordPath string) bool {
+// appendSummaryLocked 追加一条摘要并按窗口丢弃最旧的。两条压缩路径都走这里：窗口策略
+// 只该有一处（原来硬截断里另写了一份，还带一个永不失败的 k>0 —— normalize 保证
+// KeepSummaries ≥ 1）。返回被挤掉的条目，调用方要在事件里说清丢了什么（2026-12-13 第六轮）。
+func (m *Manager) appendSummaryLocked(entry types.SummaryEntry, keepWin int) []types.SummaryEntry {
+	m.session.Summaries = append(m.session.Summaries, entry)
+	if len(m.session.Summaries) <= keepWin {
+		return nil
+	}
+	k := len(m.session.Summaries) - keepWin
+	dropped := m.session.Summaries[:k]
+	m.session.Summaries = m.session.Summaries[k:]
+	return dropped
+}
+
+func (m *Manager) hardTruncateLocked(recordPath string, keepWin int) bool {
 	before := sessionChars(m.session, m.est)
 	n := len(m.session.Messages)
 	keep := 1
@@ -738,18 +746,19 @@ func (m *Manager) hardTruncateLocked(recordPath string) bool {
 		ref = "[完整会话原文已存档 —— 上下文压缩失败已硬截断，需要被截掉的细节时用 bash 抓回]"
 	}
 	// 兜底不产生正文（没有 LLM 总结），只留一条带存档指针的条目；它同样受窗口约束。
-	m.session.Summaries = append(m.session.Summaries, types.SummaryEntry{
+	dropped := m.appendSummaryLocked(types.SummaryEntry{
 		// 这里的 Count 是"从会话里移出的条数"（含状态注入项）—— 这条占位指向的是全文
 		// 存档，覆盖范围就是这些原文；LLM 成功那条用的是转写条数（不含状态项），两者
 		// 口径不同是各自的覆盖范围不同，不是笔误（2026-12-13 小黑 低危 7）。
 		Content: ref, CreatedAt: time.Now().UnixMilli(), Count: n - keep,
-		Truncated: false, RecordFile: recordPath})
-	if k := m.cfg.KeepSummaries; k > 0 && len(m.session.Summaries) > k {
-		m.session.Summaries = m.session.Summaries[len(m.session.Summaries)-k:]
+		Truncated: false, RecordFile: recordPath}, keepWin)
+	sumLost := ""
+	if len(dropped) > 0 {
+		sumLost = fmt.Sprintf("，并挤出 %d 条最旧摘要（窗口只留 %d 条）", len(dropped), keepWin)
 	}
 	m.session.Messages = withoutStateEntries(m.session.Messages) // 同上：留下的状态项会与快照重复
 	m.refreshStateSnapshotLocked()                               // 硬截断同样裁掉了状态项：按注册表补回快照
-	m.emitLocked("history", fmt.Sprintf("压缩 %d 次均无正文 → 硬截断保留最近 %d 字符（丢弃 %d 条，完整记录 %s）", maxNoTextAttempts, acc, n-keep, recordPath), ref, false, before, nil)
+	m.emitLocked("history", fmt.Sprintf("连续 %d 次无正文 → 硬截断保留最近 %d 字符（丢弃 %d 条，完整记录 %s）%s", maxNoTextAttempts, acc, n-keep, recordPath, sumLost), ref, false, before, nil)
 	return true
 }
 
