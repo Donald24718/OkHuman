@@ -492,11 +492,12 @@ func (m *Manager) doCompress(batch []types.RawEntry) (out compressOutcome) {
 					// 整个 LLM 往返期间成果都裸着，这里补一次就盖住两条路）。
 					m.emitPersist()
 					// 降级要能直接数出来：以前只能靠"数第三条 no_text"反推（小和 L-6）。
-					// 这一行不是模型尝试：attempt 位填尝试次数，outcome 说明真实动作。
+					// 这一行不是模型尝试，outcome 说明真实动作；attempt 位填循环轮号
+					// （到这里它与 noText 必然相等：取消/连不上都在上面直接 return 了）。
 					// 埋点自己写失败在这里不另外声张：同一次压缩里存档/总结的写失败会照原样
 					// 报给调用方，磁盘真坏了信号更响（2026-12-13 第六轮按主人"别为罕见情况
 					// 加代码"删掉那套计数，小K 的 N3 也证明没有任何测试钉它）。
-					m.writeCompressTrace(noText, "hard_truncate", sessionNo, len(batch), transcriptChars, res, nil)
+					m.writeCompressTrace(attempt, "hard_truncate", sessionNo, len(batch), transcriptChars, res, nil)
 				}
 				out.Changed, out.Summarized, out.Note = changed, false, note
 				return out
@@ -760,7 +761,8 @@ func (m *Manager) recordTsLocked() string {
 // writeSummaryFileLocked 压缩后总结文本落盘（2026-09-25）：
 // recordDir/session-summaries/<同名基座>.summary.txt（持锁调用）。与 session-records/
 // 存档不同文件夹、同名基座成对：总结供快速回忆任务轨迹（时间线/关键实体/完成状态），
-// 存档供按需抓回被压掉的细节。文件头带会话号/生成时间/触发原因，已有的每条历史总结另起一段。
+// 存档供按需抓回被压掉的细节。文件头带会话号/生成时间/是否硬截断（含原始字符数）/压缩前
+// 会话字符数/配对的存档路径；正文原样跟在后面，不再拼其它东西。
 func (m *Manager) writeSummaryFileLocked(ts, text string, origChars int, truncated bool, beforeChars int, recordPath string) (string, error) {
 	iso := time.Now().UTC().Format("2006-01-02T15:04:05.000Z")
 	truncNote := "否"
