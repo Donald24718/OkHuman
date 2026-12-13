@@ -9,8 +9,9 @@ package types
 const CompressSystemPrompt = "你是一个文本总结大师。"
 
 // IsCompressRequest 这次请求是不是压缩轮。判据取 system 正文：它唯一，且不出现在任何
-// 历史消息里。主循环也发 system（那份很长），靠整段相等区分；真要有人把主提示词改成
-// 这一句，受影响的只有测试夹具的分流，生产路径不用这个判据。
+// 历史消息里。主循环也发 system（那份很长），靠整段相等区分。
+// 只有测试侧用它（llm.FakeLLM 按形状分流、context 的压缩输入守卫）：生产路径不看请求
+// 形状，走的是"能不能关思考"那条接口判定（llm.NoThinkStreamer）。
 func IsCompressRequest(messages []Message) bool {
 	if len(messages) == 0 || messages[0].Role != "system" {
 		return false

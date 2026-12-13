@@ -503,7 +503,7 @@ func (m *Manager) doCompress(batch []types.RawEntry) (out compressOutcome) {
 				return out
 			}
 		}
-		m.emit(scope, fmt.Sprintf("压缩第 %d 次未拿到正文（%s，%s）：重试", attempt, kind, why), "", false, beforeChars, nil)
+		m.emit(scope, fmt.Sprintf("压缩第 %d 次没拿到正文（%s）：重试", attempt, why), "", false, beforeChars, nil)
 	}
 	m.mu.Lock()
 	// 到这里不校验 batch 与会话的对应关系：batch 是调用方在 changeMu 下从同一份 Messages
@@ -658,7 +658,7 @@ func (m *Manager) CompressNow() (string, bool) {
 	}
 	res := m.doCompress(batch)
 	if !res.Changed {
-		return "压缩未完成：" + res.Note + "（会话未改变，没有新增总结）", false
+		return "压缩未完成：" + res.Note, false
 	}
 	// 落盘位置（或写失败的原因）拼一次，两条路径共用 —— 原来同样的三分支写了两遍。
 	archive := ""
@@ -908,7 +908,7 @@ func imgSuffix(nImg int) string {
 // 长度 —— 两处读者（WebUI 徽章、/status 卡片）显示的都是"before → after"，用正文长度
 // 就会画出"500KB → 100B"这种像上下文被清空的东西（2026-12-13 小黑 低危 6）。
 // 没改动会话的路径（重试/取消）before==after，这才是实话。thinking 可空。
-// emit 广播压缩事件（非持锁路径调用）
+// 本函数自己取锁；持锁路径要用 emitLocked（sync.Mutex 非重入）。
 func (m *Manager) emit(scope, detail, text string, truncated bool, beforeChars int, thinking *string) {
 	m.mu.Lock()
 	m.emitLocked(scope, detail, text, truncated, beforeChars, thinking)
