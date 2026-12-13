@@ -290,3 +290,34 @@ func TestCompressNowNoRoomChangesNothing(t *testing.T) {
 		t.Fatalf("三次无正文都要记：%d 行", len(lines))
 	}
 }
+
+// TestCompressEventReportsSessionChars：压缩事件的 Before/After 是**会话**字符数。
+// 两处读者（WebUI 徽章、/status 历史卡片）显示的都是"before → after"，之前填的是总结
+// 正文长度，硬截断时会画成"500KB → 100B"，像上下文被清空（2026-12-13 小黑 低危 6）。
+func TestCompressEventReportsSessionChars(t *testing.T) {
+	client := &stubCompressClient{texts: []string{strings.Repeat("摘要正文", 50)}}
+	m := compressFixture(t, client)
+	before := sessionChars(m.Session(), m.est)
+	var evs []CompressEvent
+	m.AddCompressListener(func(e CompressEvent) { evs = append(evs, e) })
+	if _, changed := m.CompressNow(); !changed {
+		t.Fatal("这次应当成功")
+	}
+	after := sessionChars(m.Session(), m.est)
+	var last *CompressEvent
+	for i := range evs {
+		if evs[i].Text != "" {
+			last = &evs[i]
+		}
+	}
+	if last == nil {
+		t.Fatalf("没有带正文的成功事件：%+v", evs)
+	}
+	if last.BeforeChars != before || last.AfterChars != after {
+		t.Fatalf("前后字符数应是会话字符数（不是总结长度）：应为 %d→%d，实为 %d→%d",
+			before, after, last.BeforeChars, last.AfterChars)
+	}
+	if after >= before {
+		t.Fatalf("压缩后会话应更短：%d → %d", before, after)
+	}
+}
