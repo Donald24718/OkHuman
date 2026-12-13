@@ -446,12 +446,13 @@ func (m *Manager) doCompress(batch []types.RawEntry) (out compressOutcome) {
 	// 错误被下一轮覆盖，只有最后一次进 note）。
 	var traceFails int
 	var traceLast error
-	addTraceErr := func(note string) string {
+	// 埋点写失败要挂在返回给调用方的那句 note 上。挂在出口一次，不在每个出口各包一层：
+	// 少四处噪音，也不会出现"以后新加的出口忘了包"（2026-12-13 第六轮）。
+	defer func() {
 		if traceFails > 0 {
-			note += fmt.Sprintf("；%d 次埋点写入失败（最后一次：%v）", traceFails, traceLast)
+			out.Note += fmt.Sprintf("；%d 次埋点写入失败（最后一次：%v）", traceFails, traceLast)
 		}
-		return note
-	}
+	}()
 	// attempt 在循环外声明：成功那一轮的轮号要写进埋点（第 1 成就写 1，第 3 成才写 3）。
 	attempt := 0
 	for attempt = 1; ; attempt++ {
@@ -482,13 +483,13 @@ func (m *Manager) doCompress(batch []types.RawEntry) (out compressOutcome) {
 		switch kind {
 		case "cancelled":
 			// /stop、/reset 或上一轮已收：这一轮不该再动任何东西。
-			out.Note = addTraceErr("本轮已被停止/取消：压缩中止，会话未改动")
+			out.Note = "本轮已被停止/取消：压缩中止，会话未改动"
 			return out
 		case "transport":
 			// 不重试：连不上 = 这一轮根本没问到模型。自动路径下一条消息还会再来一次，
 			// 手动路径直接把话说明白 —— 为一次抖动加一层重试，读者要多理解一个计数器
 			// 和一个上限（2026-12-13 第六轮按主人的"别为罕见情况加代码"删掉）。
-			out.Note = addTraceErr("压缩请求连不上（" + why + "）：会话未改动，下一轮再试")
+			out.Note = "压缩请求连不上（" + why + "）：会话未改动，下一轮再试"
 			return out
 		default:
 			noText++
@@ -512,7 +513,7 @@ func (m *Manager) doCompress(batch []types.RawEntry) (out compressOutcome) {
 						traceLast = terr
 					}
 				}
-				out.Changed, out.Summarized, out.Note = changed, false, addTraceErr(note)
+				out.Changed, out.Summarized, out.Note = changed, false, note
 				return out
 			}
 		}
