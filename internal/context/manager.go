@@ -8,10 +8,10 @@ package context
 //   压缩后总结文本另存 data.dir/session-summaries/（与存档同名基座、不同文件夹配对，
 //   2026-09-25）；新 summary 附两行指针：总结文本文件 + 存档文件
 //   （回忆轨迹先看总结，被压掉的细节按需 cat/grep 存档抓回）
-// - 失败兜底：空闲超时重试 3 次仍失败 → 硬截断到 hard_trunc_chars；
-//   其他错误（含 /stop 中断）→ 不重试、session 不变（下轮消息再试）
-// - 硬截断只有一个触发点：上面那条 3 次空闲超时（2026-10-18 删 4xx 回退阶梯后，
-//   原先经阶梯调用的 forceHardTruncate 入口已不存在）
+// - 失败分类：拿不到正文（累计 3 次，中途不清零）→ 硬截断到 hard_trunc_chars；传输类（含空闲超时）
+//   与 /stop 取消 → 不重试、会话与摘要窗都不动（下一条消息再走正常路径）
+// - 硬截断只有一个触发点：上面那条“累计 3 次没有正文”。它不产生总结，
+//   所以那份保留预算按“还容得下多少”定，不按“尽量少留”定（内置默认 150000 字符）。
 //
 // 热更新（2026-09-03）：SetCfg/SetLLM/SetSystemPrompt 支持 POST /config 即时生效。
 
@@ -48,8 +48,8 @@ type CompressEvent struct {
 type Cfg struct {
 	MaxTokens       int
 	KeepRecentChars int // 正常压缩：从最新往回保留这么多字符的原文
-	// HardTruncChars：降级（三次没正文）时硬截断的保留预算，从最新往收到这个字符数就停。
-	// 不设（0）= 只留最新一条 —— 那是最狠的降级，所以默认值给在 config/default.json 里。
+	// HardTruncChars：硬截断（没有正文可退时）的保留预算，单位字符，从最新往收到这个数就停。
+	// 默认值在 internal/config 的 Default() 里（150000）。这条路上没有总结来替代被丢的上下文，别往小里改。
 	HardTruncChars   int
 	StreamIdleMS     int
 	CharsPerToken    float64
