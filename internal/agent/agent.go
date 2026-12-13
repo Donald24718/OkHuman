@@ -174,8 +174,9 @@ func (a *Agent) wireCompressEvents(emit func(types.AgentEvent)) func() {
 			"before_chars": e.BeforeChars,
 			"after_chars":  e.AfterChars,
 			"truncated":    e.Truncated, // 正文超 summary_max_chars 被硬截断
-			"sum_window":   e.Window,    // 当时生效的 context.keep_summaries
+			"sum_window":   e.Window,
 			"text":         e.Text,
+			// 当时生效的 context.keep_summaries
 		}
 		if e.Thinking != nil {
 			ev["thinking"] = *e.Thinking

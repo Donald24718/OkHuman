@@ -957,7 +957,7 @@ function handleChatEvent(type, data) {
       break;
     case "compress": {
       compressLiveEnd(data.scope);
-      const badge = `${fmtBytes(data.before_chars)} → ${fmtBytes(data.after_chars)}${data.truncated ? ` · ⚠正文超 ${data.sum_window ? "" : ""}上限已硬截断` : ""}${data.forced ? " · ⚠强制截断" : ""}`;
+      const badge = `${fmtBytes(data.before_chars)} → ${fmtBytes(data.after_chars)}${data.truncated ? " · ⚠正文超上限已硬截断" : ""}`;
       let body = "";
       if (data.thinking) body += `【压缩轮思考】\n${data.thinking}\n\n`;
       if (data.text) body += `【压缩后内容】\n${data.text}`;
