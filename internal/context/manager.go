@@ -389,6 +389,10 @@ type compressOutcome struct {
 
 // doCompress 用具名返回值 out：存档路径在函数开头就写好了，后面六个出口都带着它走，
 // 不必每个 return 重新拼一遍（也不必把结果藏在 Manager 字段里）。
+// maxNoTextAttempts 主人定的口径：连续拿不到正文多少次就放弃 LLM 压缩改硬截断。
+// 文案里那个数字也用它，别处不许再写死（2026-12-13 第六轮）。
+const maxNoTextAttempts = 3
+
 func (m *Manager) doCompress(batch []types.RawEntry) (out compressOutcome) {
 	m.mu.Lock()
 	keepWin := m.cfg.KeepSummaries // 锁内取一次；出锁后拼文案若再读 m.cfg 会与 SetCfg 竞态
@@ -435,7 +439,7 @@ func (m *Manager) doCompress(batch []types.RawEntry) (out compressOutcome) {
 	//   被 /stop 取消、连不上引擎 = 模型根本没被问到 → 立刻停，会话与摘要窗都不动。
 	//   这两种都不重试（第六轮按主人"别为罕见情况加代码"把"传输重试一次"删了）：自动路径
 	//   下一条消息本来就会再来一次，手动路径把原因说清就够。
-	const maxNoText = 3
+	const maxNoText = maxNoTextAttempts
 	var res *CompressResult
 	var noText int
 	// 埋点自己写失败也得被说出来，而且要能数出有几轮失败（小鲸 低危 6c：原来前几轮的
@@ -515,13 +519,12 @@ func (m *Manager) doCompress(batch []types.RawEntry) (out compressOutcome) {
 		m.emit(scope, fmt.Sprintf("压缩第 %d 次未拿到正文（%s，%s）：重试", attempt, kind, why), "", false, beforeChars, nil)
 	}
 	m.mu.Lock()
-	if len(batch) == 0 || len(batch) > len(m.session.Messages) {
-		// 内部不一致：没有原文可删（或批次大于会话）。此时若继续放 summary，
-		// 上下文只会**变长**却报"压缩成功"，所以直接退出（2026-11-13 四方审计）。
-		m.mu.Unlock()
-		out.Note = "内部不一致：待压批次与实际会话不匹配，会话未改动"
-		return out
-	}
+	// 到这里不校验 batch 与会话的对应关系：batch 是调用方在 changeMu 下从同一份 Messages
+	// 切出来的，而本文件里所有对 Messages 的追加（AddMessage、appendStateItemLocked 的
+	// 调用方）都在 changeMu 下，Restore 只在启动时用（那时还没有压缩在飞）。
+	// 2026-11-13 四方审计曾在这里加过一道"batch 比会话长就退出"的守卫，那个条件按上面的
+	// 不变式永不成立（第六轮按主人"别为罕见情况写代码"删掉；真被破坏时下面那行切片会
+	// 直接 panic，比静默改错更容易发现）。
 	// 落在保留窗里的状态注入项也删掉：keepWindowLocked 只按字符划窗，不会替我删它，
 	// 留着就是同一份文件两份全文（快照已经把最新版带上了）。纯 append 只在压缩前成立，
 	// 压缩点是全链路唯一允许改写已存在消息的地方。
@@ -736,6 +739,9 @@ func (m *Manager) hardTruncateLocked(recordPath string) bool {
 	}
 	// 兜底不产生正文（没有 LLM 总结），只留一条带存档指针的条目；它同样受窗口约束。
 	m.session.Summaries = append(m.session.Summaries, types.SummaryEntry{
+		// 这里的 Count 是"从会话里移出的条数"（含状态注入项）—— 这条占位指向的是全文
+		// 存档，覆盖范围就是这些原文；LLM 成功那条用的是转写条数（不含状态项），两者
+		// 口径不同是各自的覆盖范围不同，不是笔误（2026-12-13 小黑 低危 7）。
 		Content: ref, CreatedAt: time.Now().UnixMilli(), Count: n - keep,
 		Truncated: false, RecordFile: recordPath})
 	if k := m.cfg.KeepSummaries; k > 0 && len(m.session.Summaries) > k {
@@ -743,7 +749,7 @@ func (m *Manager) hardTruncateLocked(recordPath string) bool {
 	}
 	m.session.Messages = withoutStateEntries(m.session.Messages) // 同上：留下的状态项会与快照重复
 	m.refreshStateSnapshotLocked()                               // 硬截断同样裁掉了状态项：按注册表补回快照
-	m.emitLocked("history", fmt.Sprintf("压缩 3 次均无正文 → 硬截断保留最近 %d 字符（丢弃 %d 条，完整记录 %s）", acc, n-keep, recordPath), ref, false, before, nil)
+	m.emitLocked("history", fmt.Sprintf("压缩 %d 次均无正文 → 硬截断保留最近 %d 字符（丢弃 %d 条，完整记录 %s）", maxNoTextAttempts, acc, n-keep, recordPath), ref, false, before, nil)
 	return true
 }
 
