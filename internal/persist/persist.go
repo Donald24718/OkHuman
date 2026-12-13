@@ -25,7 +25,7 @@ const (
 	LogFile     = "okhuman.log"
 )
 
-// Snapshot 会话快照（落盘格式 { no, seq, state }）
+// Snapshot 会话快照（落盘格式 { no, state }；旧文件里的 seq 是未知键，读到就忽略）
 type Snapshot struct {
 	No    int                 `json:"no"`
 	State *types.SessionState `json:"state"`
@@ -224,8 +224,8 @@ func (p *Persistence) SaveSession(snap *Snapshot) error {
 //	正常 → (snapshot, nil)。
 //
 // 以前损坏也回 (nil, nil) → 半截文件被当"无会话"，整个会话静默归零、日志一行没有。
-// 唯一形状：{ no, seq, state: { id, summaries:[…], messages:[…] } }。
-// 校验口径：no/seq 必须数字；summaries 若存在必须是数组、每项 content 必须是字符串
+// 唯一形状：{ no, state: { id, summaries:[…], messages:[…] } }。
+// 校验口径：no 必须数字（旧文件里的 seq 等未知键一律忽略）；summaries 若存在必须是数组、每项 content 必须是字符串
 // （任一项形状异常 → 整份拒载，与 validEntry 同口径）；每条消息 role 必须 string，
 // content 必须 string 或数组（/inject 附件消息的 content 是 parts 数组）。
 // 2026-11-05：删掉 TS 版三层形状（raw/t1s/t2）的迁移与单条 summary 的旧字段——

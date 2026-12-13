@@ -612,3 +612,32 @@ func TestCompressCommitRemovesRetainedStateItem(t *testing.T) {
 		t.Fatalf("这条摘要应声明覆盖 1 个条目（正文那条），实际 Count=%d", sums[0].Count)
 	}
 }
+
+// Count 只数"被这条总结覆盖的条数"：状态注入项虽然也被移出会话，但它的内容由快照承载、
+// 不在这条总结里 —— 把它算进"覆盖 N 条"就是高报（2026-12-13 小鲸 低危 4 / 小黑 低危 7，
+// 上一版注释写的口径相反，已按这两份复审改掉）。
+func TestCompressCountExcludesStateEntries(t *testing.T) {
+	dir := t.TempDir()
+	fake := llm.NewFakeLLM([]llm.FakeStep{{Type: "compress", Scope: "history", Text: "只总结正文那条"}})
+	m := stateMgrWithLLM(t, fake, 10, 10000) // 保留窗 10 字符 → 只留最新一条
+	if _, err := m.StateAdd(writeFile(t, dir, "a.md", strings.Repeat("内容", 60))); err != nil {
+		t.Fatal(err)
+	}
+	m.SyncState() // 状态项先落进 Messages（位置在最前）
+	m.AddMessage(&types.RawEntry{Role: "user", Content: "正文一，要被压掉的那种"})
+	m.AddMessage(&types.RawEntry{Role: "user", Content: "正文二，最新那条"})
+	msgs := m.Session().Messages
+	if len(msgs) != 3 || !isStateEntry(msgs[0]) {
+		t.Fatalf("前置条件不对（状态项 + 两条正文，状态项在最前）：%d 条", len(msgs))
+	}
+	if _, ok := m.CompressNow(); !ok {
+		t.Fatalf("压缩应成功")
+	}
+	sums := m.Session().Summaries
+	if len(sums) != 1 {
+		t.Fatalf("应生成一条总结，实际 %d", len(sums))
+	}
+	if sums[0].Count != 1 {
+		t.Fatalf("待压批里有 1 条状态项 + 1 条正文，Count 应为 1（只数被总结覆盖的），实际 %d", sums[0].Count)
+	}
+}

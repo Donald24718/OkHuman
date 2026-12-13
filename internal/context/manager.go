@@ -378,12 +378,14 @@ func (m *Manager) estimateTotalLocked() int {
 // 旧实现无条件回 true，模型报错/空输出时用户看到"已提交压缩…新增 1 条总结"，
 // 而会话其实一点没变（2026-11-13 四方审计：小影 R2、小黑 #11）。
 type compressOutcome struct {
+	// transcribed = 被这次总结覆盖的条数（不含状态注入项），与 SummaryEntry.Count 同口径。
 	// keepWin 是锁内取到的窗口配置。出锁后拼 detail 若直接读 m.cfg，会与 SetCfg 的写
 	// 构成 data race（2026-11-13 第四轮 A1，-race 实抓：SetCfg 写 / CompressNow 读）。
-	keepWin    int
-	Changed    bool   // 会话是否真的被改动（含硬截断这种降级）
-	Summarized bool   // 是否由模型生成了总结（硬截断只放占位 stub，不算）
-	Note       string // 失败或降级的原因（可为空）
+	keepWin     int
+	transcribed int
+	Changed     bool   // 会话是否真的被改动（含硬截断这种降级）
+	Summarized  bool   // 是否由模型生成了总结（硬截断只放占位 stub，不算）
+	Note        string // 失败或降级的原因（可为空）
 }
 
 func (m *Manager) doCompress(batch []types.RawEntry) compressOutcome {
@@ -406,11 +408,17 @@ func (m *Manager) doCompress(batch []types.RawEntry) compressOutcome {
 		m.refreshStateSnapshotLocked()
 		note := fmt.Sprintf("待压的 %d 条全是状态层注入项，没有正文可总结：已直接丢弃（保留窗里的状态项也一并裁掉，免得与快照重复）并按注册表刷新快照，未生成总结", n)
 		m.emitLocked("history", note, "", false, beforeChars, nil)
+		keepSummaries := m.cfg.KeepSummaries // 锁内取：出锁读 m.cfg 与 SetCfg 竞态（小鲸 低危 9）
 		m.mu.Unlock()
 		m.emitPersist()
-		return compressOutcome{keepWin: m.cfg.KeepSummaries, Note: note, Changed: true}
+		return compressOutcome{keepWin: keepSummaries, Note: note, Changed: true}
 	}
-	transcript := Transcript(withoutStateEntries(batch))
+	// 转写条目取一次并留名：Count 与所有"N 条"文案都用它，不用 len(batch)。状态注入项
+	// 确实也被这次移出了会话，但它的内容由快照承载、不在这条总结里 —— 注入头"覆盖 N 条
+	// 早期对话"把状态项算进去就是高报（2026-12-13 小鲸 低危 4 / 小黑 低危 7；
+	// state_test.go 里对 Count 的断言口径也是"正文那条"）。
+	transcriptEntries := withoutStateEntries(batch)
+	transcript := Transcript(transcriptEntries)
 	transcriptChars := textutil.UTF16Len(transcript)
 	sessionNo := m.sessionNo
 	streamIdleMS := m.cfg.StreamIdleMS
@@ -426,6 +434,16 @@ func (m *Manager) doCompress(batch []types.RawEntry) compressOutcome {
 	const maxNoText, maxTransport = 3, 2
 	var res *CompressResult
 	var noText, transport int
+	// 埋点自己写失败也得被说出来，而且要能数出有几轮失败（小鲸 低危 6c：原来前几轮的
+	// 错误被下一轮覆盖，只有最后一次进 note）。
+	var traceFails int
+	var traceLast error
+	addTraceErr := func(note string) string {
+		if traceFails > 0 {
+			note += fmt.Sprintf("；%d 次埋点写入失败（最后一次：%v）", traceFails, traceLast)
+		}
+		return note
+	}
 	// attempt 在循环外声明：成功那一轮的轮号要写进埋点（第 1 成就写 1，第 3 成才写 3）。
 	attempt := 0
 	for attempt = 1; ; attempt++ {
@@ -449,12 +467,9 @@ func (m *Manager) doCompress(batch []types.RawEntry) compressOutcome {
 		} else if callErr != nil && !isIdleTimeout(callErr) {
 			kind = "transport"
 		}
-		traceErr := m.writeCompressTrace(attempt, kind, sessionNo, len(batch), transcriptChars, res, callErr)
-		addTraceErr := func(note string) string {
-			if traceErr != nil {
-				note += "；埋点写入失败：" + traceErr.Error()
-			}
-			return note
+		if e := m.writeCompressTrace(attempt, kind, sessionNo, len(batch), transcriptChars, res, callErr); e != nil {
+			traceFails++
+			traceLast = e
 		}
 		switch kind {
 		case "cancelled":
@@ -485,7 +500,8 @@ func (m *Manager) doCompress(batch []types.RawEntry) compressOutcome {
 					// 降级要能直接数出来：以前只能靠"数第三条 no_text"反推（小和 L-6）。
 					// 这一行不是模型尝试：attempt 位填尝试次数，outcome 说明真实动作。
 					if terr := m.writeCompressTrace(noText, "hard_truncate", sessionNo, len(batch), transcriptChars, res, nil); terr != nil {
-						note += "；埋点写入失败：" + terr.Error()
+						traceFails++
+						traceLast = terr
 					}
 				}
 				return compressOutcome{keepWin: keepWin, Changed: changed, Summarized: false, Note: addTraceErr(note)}
@@ -540,7 +556,7 @@ func (m *Manager) doCompress(batch []types.RawEntry) compressOutcome {
 	entry := types.SummaryEntry{Content: body, CreatedAt: time.Now().UnixMilli(),
 		// Count = 本次从会话里移除的条数（含被滤掉、不进转写的状态注入项）——
 		// 注入头"覆盖 N 条"说的是被裁范围，不是转写条数（2026-12-13 小黑 低危 7）。
-		Count: len(batch), OrigChars: origChars, Truncated: truncated,
+		Count: len(transcriptEntries), OrigChars: origChars, Truncated: truncated,
 		SummaryFile: summaryPath, RecordFile: recordPath}
 	m.session.Summaries = append(m.session.Summaries, entry)
 	dropped := []types.SummaryEntry(nil)
@@ -556,13 +572,17 @@ func (m *Manager) doCompress(batch []types.RawEntry) compressOutcome {
 		truncNote = fmt.Sprintf("（超 %d 上限已硬截断，原 %d 字符）", maxChars, origChars)
 	}
 	detail := fmt.Sprintf("%d 条最早消息 → 新 1 条总结，正文 %d 字符%s；摘要窗口保留 %d 条",
-		len(batch), textutil.UTF16Len(body), truncNote, keepWin)
+		len(transcriptEntries), textutil.UTF16Len(body), truncNote, keepWin)
 	if summaryPath != "" {
 		detail += "，总结文本已落盘"
 	}
 	for _, d := range dropped {
-		detail += fmt.Sprintf("\n丢弃最旧一条（超出窗口）：覆盖 %d 条、%d 字符，文本 %s，原文 %s",
-			d.Count, d.OrigChars, d.SummaryFile, d.RecordFile)
+		cover := fmt.Sprintf("覆盖 %d 条", d.Count)
+		if d.Count <= 0 {
+			cover = "未裁任何消息（旧版占位条目）" // 与注入头、前端同一守卫（小鲸 低危 7）
+		}
+		detail += fmt.Sprintf("\n丢弃最旧一条（超出窗口）：%s、%d 字符，文本 %s，原文 %s",
+			cover, d.OrigChars, d.SummaryFile, d.RecordFile)
 	}
 	if e := m.writeCompressTrace(attempt, "ok", sessionNo, len(batch), transcriptChars, res, nil); e != nil {
 		detail += "；埋点写入失败：" + e.Error()
@@ -572,7 +592,7 @@ func (m *Manager) doCompress(batch []types.RawEntry) compressOutcome {
 	// emitPersist 原本只在 AddMessage / 状态层路径上有，手动 /compress 之后没有任何写入，
 	// 盘上仍是压缩前的会话 —— 这时重启，这次压缩白做（旧会话原样恢复，原文不丢）。
 	m.emitPersist()
-	return compressOutcome{keepWin: keepWin, Changed: true, Summarized: true}
+	return compressOutcome{keepWin: keepWin, transcribed: len(transcriptEntries), Changed: true, Summarized: true}
 }
 
 // emitCompressDelta 广播压缩流增量（WebUI "压缩中" 实时显示）
@@ -661,7 +681,7 @@ func (m *Manager) CompressNow() (string, bool) {
 		}
 		return s, true
 	}
-	detail := fmt.Sprintf("已提交压缩：%d 条最旧消息 → 新增 1 条总结（压缩前 %d 字符，窗口保留 %d 条）", len(batch), before, out.keepWin)
+	detail := fmt.Sprintf("已提交压缩：%d 条最旧消息 → 新增 1 条总结（压缩前 %d 字符，窗口保留 %d 条）", out.transcribed, before, out.keepWin)
 	if rec != "" {
 		detail += "\n全文存档：" + rec
 	} else if recErr != nil {

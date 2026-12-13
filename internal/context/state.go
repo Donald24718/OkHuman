@@ -61,7 +61,7 @@ func stateHash(b []byte) string {
 // isStateContent 认一条状态注入项：按正文前缀（与 SummaryMarker / ToolResultMarker 同口径）。
 // 已知碰撞：我若真发一条以 "[状态层]" 开头的 user 消息，会被当状态项对待：不进压缩输入，
 // 并且会在压缩/硬截断时被裁掉。后果不算数据丢失——全文仍在提交前落盘的 session-records
-// 存档里，按 seq 能取回；但它确实会从上下文里消失，所以这个前缀不能拿来当普通消息的开头。
+// 存档里，按内容能 grep 回来（存档条目不带编号）；但它确实会从上下文里消失，所以这个前缀不能拿来当普通消息的开头。
 func isStateContent(role string, c types.Content) bool {
 	return role == "user" && strings.HasPrefix(types.AsString(c), StateMarker)
 }

@@ -58,3 +58,36 @@ func TestKeepWindowKeepsLatestWithinBudget(t *testing.T) {
 		t.Errorf("空会话应为 0，得 %d", got)
 	}
 }
+
+// 硬截断的预算边界与 keep 窗口同一口径：累计正好等于 hard_trunc_chars 要继续收，
+// 超一个字符才停；裁无可裁时什么都不动（2026-12-13 小鲸 低危 9：这条边界原本没锁）。
+func TestHardTruncateKeepsLatestWithinBudget(t *testing.T) {
+	mk := func(s string) types.RawEntry { return types.RawEntry{Role: "user", Content: s} }
+	msgs := func() []types.RawEntry { return []types.RawEntry{mk("aaaa"), mk("bb"), mk("c")} } // 从旧到新
+	newMgr := func(budget int) *Manager {
+		m := &Manager{est: NewEst(1.0, 0), session: &types.SessionState{}}
+		m.cfg.HardTruncChars, m.cfg.KeepSummaries, m.cfg.SummaryMaxChars = budget, 5, 30000
+		m.session.Messages = msgs()
+		return m
+	}
+	for _, c := range []struct {
+		budget  int
+		want    int  // 应保留的条数
+		changed bool // 是否真的改了会话
+	}{
+		{3, 2, true},   // "c"+"bb"=3 正好等于预算 → 收；再加 "aaaa" 就超 → 停
+		{2, 1, true},   // 超一个字符即停，只留最新一条
+		{99, 3, false}, // 全部在预算内：会话与摘要窗都不许动
+	} {
+		m := newMgr(c.budget)
+		if got := m.hardTruncateLocked("rec.txt"); got != c.changed {
+			t.Errorf("预算 %d：应报改动=%v，实得 %v", c.budget, c.changed, got)
+		}
+		if n := len(m.session.Messages); n != c.want {
+			t.Errorf("预算 %d：应保留 %d 条，实得 %d 条", c.budget, c.want, n)
+		}
+		if !c.changed && len(m.session.Summaries) != 0 {
+			t.Errorf("预算 %d：什么都没裁，却往摘要窗加了占位", c.budget)
+		}
+	}
+}
