@@ -27,7 +27,7 @@ func TestStateLayerWindowProblem(t *testing.T) {
 	}
 	// 配置文件里没这两个键（或写 0）时按实际生效的默认值算，不能 0×0 静默放过（小黑 N2-B）
 	if msg := StateLayerWindowProblem(cfgOf(40000, 1.5, 0, 0)); msg == "" {
-		t.Fatal("缺键会被 context.NormalizeCfg 兜成 10/10000，校验必须按兜后的值算")
+		t.Fatal("缺键会被 config.Default() 兜成默认值，校验必须按兜后的值算")
 	}
 	// 恰好等于窗口：按规格"不得超过"，放行
 	if msg := StateLayerWindowProblem(cfgOf(100000, 1, 10, 10000)); msg != "" {

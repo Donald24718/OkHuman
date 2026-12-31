@@ -1,0 +1,3 @@
+# 构建产物（go build -o alarm . 可再生）
+/alarm
+# data/、*.log、sounds/*.wav 由中央 .gitignore 覆盖

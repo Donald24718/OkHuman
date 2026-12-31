@@ -41,22 +41,31 @@ func fatalf(format string, args ...interface{}) {
 	os.Exit(1)
 }
 
-// promptDirFromArgs 取命令行里那个**可选的**提示词目录（第一个非 flag 参数）并解析成
-// 绝对路径；没有参数则返回空串。空串或以 "-" 开头按用法错误处理（与旧内联写法同语义）。
+// promptDirFromArgs 取命令行里那个**可选的**提示词目录（至多一个非 flag 参数）并解析成
+// 绝对路径；没有参数则返回空串。空串、以 "-" 开头按用法错误处理（与旧内联写法同语义）；
+// 多给位置参数比旧内联写法静默取第一个更严——那会把「多打了一个路径」藏住。
 // 2026-11-12 从 main() 抽出：这段有三条优先级、最容易写错，且不该只能靠启动来验。
 func promptDirFromArgs(args []string) (string, error) {
 	const usage = "非法启动参数：%s（格式：可选一个提示词目录绝对路径）"
+	dir := ""
 	for _, arg := range args {
 		if arg == "" || strings.HasPrefix(arg, "-") {
 			return "", fmt.Errorf(usage, arg)
 		}
-		abs, err := filepath.Abs(arg)
-		if err != nil {
+		if dir != "" {
+			// 第二个位置参数：静默取第一个会把「多打了一个路径」藏住
 			return "", fmt.Errorf(usage, arg)
 		}
-		return abs, nil
+		dir = arg
 	}
-	return "", nil
+	if dir == "" {
+		return "", nil
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return "", fmt.Errorf(usage, dir)
+	}
+	return abs, nil
 }
 
 // resolvePromptDir 提示词目录优先级：命令行给的目录 > config 里的绝对目录 >
@@ -71,6 +80,27 @@ func resolvePromptDir(argDir, root, cfgDir string) string {
 		return filepath.Join(root, cfgDir)
 	}
 }
+
+// ensureAuthToken 保证配置里有稳定令牌：没有就生成一个并写回实例的 config/user.json。
+// 不落盘等于每次重启换一个，调用方永远追不上；日志只说"生成了"，不打印值。
+// 写不回去就报错（不留"没配令牌 = 无鉴权"的后路）。返回 whether 新生成。
+func ensureAuthToken(root string, cfg *config.Config, logf func(string, ...interface{})) (bool, error) {
+	if cfg.Server.AuthToken != "" {
+		return false, nil
+	}
+	tok, err := config.NewAuthToken()
+	if err != nil {
+		return false, fmt.Errorf("生成 server.auth_token 失败：%w", err)
+	}
+	cfg.Server.AuthToken = tok
+	if err := config.SaveUserPatch(root, map[string]interface{}{
+		"server": map[string]interface{}{"auth_token": tok}}); err != nil {
+		return false, fmt.Errorf("server.auth_token 已生成但写不进 config/user.json：%w（没有稳定令牌就不启动）", err)
+	}
+	logf("[auth] 已生成 API 访问令牌并写入 config/user.json（值不在日志里）")
+	return true, nil
+}
+
 func main() {
 	// root = 可执行文件目录（TS: fileURLToPath(new URL("..", import.meta.url)) = 项目根）
 	exe, err := os.Executable()
@@ -84,11 +114,20 @@ func main() {
 		fatalf("配置加载失败：%v", err)
 	}
 
+	// API 访问令牌（2026-12-24，主人定：Host 白名单换 token，不留双通道）。
+	// 没配就现场生成一个并写进实例的 config/user.json —— 不落盘等于每次重启换一个，
+	// 调用方永远追不上；日志只说"生成了"，不打印值。
+	if _, err := ensureAuthToken(root, cfg, func(f string, a ...interface{}) { fmt.Fprintf(os.Stderr, f+"\n", a...) }); err != nil {
+		fatalf("%v", err)
+	}
+
 	// 工具超时接线（2026-10-02）：tools.timeout_sec / fg_timeout_sec 灌进 tools 包。
 	// 执行上限与注入给模型的描述文本同源生成——改配置即改模型看到的数字，
 	// 不再出现"配置可改、描述写死"的不一致。
 	// 配置以秒为单位（2026-10-18 单位统一）→ 内部仍按毫秒计时，这里换算一次
-	tools.Configure(cfg.Tools.FgTimeoutSec*1000, cfg.Tools.TimeoutSec*1000)
+	tools.Configure(cfg.Tools.FgTimeoutSec*1000, cfg.Tools.TimeoutSec*1000, tools.SearchSpec{
+		Roots: cfg.Search.Roots, MaxWords: cfg.Search.MaxWords, Top: cfg.Search.Top,
+	})
 
 	// ---------- 可选提示词目录（命令行第一个非 flag 参数） ----------
 	// 指定则覆盖 cfg.system_prompt.dir（解析为绝对路径）；缺省用 config 里的相对目录。
@@ -141,7 +180,9 @@ func main() {
 	// /tmp；并在启动时清掉上次被强杀留下的残留——defer os.Remove 在 SIGKILL 下不跑，
 	// 信号处理也拦不住 SIGKILL，所以兜底必须放在启动时，不依赖优雅退出。
 	tools.SetScriptDir(filepath.Join(dataDir, "bash-jobs"))
-	tools.SetSelfID(port, dataDir) // 向工具子进程声明身份（见 tools.SetSelfID）
+	if err := tools.SetSelfID(port, dataDir, cfg.Server.AuthToken); err != nil { // 身份声明（见 tools.SetSelfID）
+		log(fmt.Sprintf("[auth] 警告：令牌写不进 %s/auth-token，独立服务将取不到它：%v", dataDir, err))
+	}
 	if n := tools.CleanupStaleScripts(); n > 0 {
 		log(fmt.Sprintf("[tools] 已清理上次遗留的命令脚本 %d 个（%s）", n, filepath.Join(dataDir, "bash-jobs")))
 	}

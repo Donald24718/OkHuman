@@ -1,0 +1,9 @@
+/browserd
+/browserctl
+/browser
+
+# 编译产物（go build 可再生，2026-11-12 起不入库）
+/cmd/browserctl/browserctl
+/cmd/browserd/browserd
+/config.json
+/data/

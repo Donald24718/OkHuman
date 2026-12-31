@@ -3,6 +3,7 @@ package types
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 )
 
@@ -20,7 +21,7 @@ func TestPartTypeErrorIsNotSwallowed(t *testing.T) {
 }
 
 func TestAsPartsSurvivesJSONRoundTrip(t *testing.T) {
-	// 落盘里 content 就长这样（会话文件、/inject 请求都走这条路）
+	// 落盘里 content 就长这样（会话文件都走这条路）
 	const partsJSON = `[{"type":"text","text":"第一段"},{"type":"image","ref":"inj-1"}]`
 	var decoded interface{}
 	if err := json.Unmarshal([]byte(partsJSON), &decoded); err != nil {
@@ -49,5 +50,24 @@ func TestFromPartMapSameStrictnessAsUnmarshal(t *testing.T) {
 		if e1 == nil || e2 == nil {
 			t.Errorf("坏形状被放过（UnmarshalJSON=%v FromPartMap=%v）：%v", e1, e2, m)
 		}
+	}
+}
+
+// 2026-12-30 审计：单个坏元素不再让整段静默变 nil（消息按 0 字符计预算、
+// 拼给模型时整段消失）——对齐 persist 的 entryFromJSON 口径：降级成文本存根。
+func TestAsPartsBadElementBecomesStub(t *testing.T) {
+	var decoded interface{}
+	if err := json.Unmarshal([]byte(`[{"type":"text","text":"好的"},123]`), &decoded); err != nil {
+		t.Fatal(err)
+	}
+	got := AsParts(decoded)
+	if len(got) != 2 {
+		t.Fatalf("应保留两个元素，得 %+v", got)
+	}
+	if got[0].Text != "好的" {
+		t.Errorf("好元素应原样保留： %+v", got[0])
+	}
+	if got[1].Type != "text" || !strings.Contains(got[1].Text, "解析失败") {
+		t.Errorf("坏元素应降级为文本存根： %+v", got[1])
 	}
 }

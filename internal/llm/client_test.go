@@ -1,24 +1,24 @@
 package llm
 
 import (
+	"strings"
 	"testing"
 	"time"
+
+	"okhuman/internal/types"
 )
 
-// TestIdleFallback 主循环空闲超时口径（2026-10-18 A5）：配了 stream_idle_sec 就用它；
-// 没配才回落旧行为 max(timeout_sec, 10 分钟)。此前主循环不可配，后端卡住白挂 10 分钟。
-func TestIdleFallback(t *testing.T) {
-	c := NewOpenAiClient(ClientConfig{TimeoutMS: 300000, StreamIdleMS: 120000})
-	if got := c.idleFallback(); got != 120*time.Second {
-		t.Errorf("配置值未生效：得 %v，期望 120s", got)
+func TestClientContracts(t *testing.T) {
+	for _, tc := range []struct{ timeout, stream, minutes int }{{300000, 120000, 2}, {300000, 0, 10}, {900000, 0, 15}} {
+		c := NewOpenAiClient(ClientConfig{TimeoutMS: tc.timeout, StreamIdleMS: tc.stream})
+		if got := c.idleFallback(); got != time.Duration(tc.minutes)*time.Minute {
+			t.Fatalf("got %v, want %d minutes", got, tc.minutes)
+		}
 	}
-	// 未配置 → 旧口径 max(timeout_sec, 600000)
-	c2 := NewOpenAiClient(ClientConfig{TimeoutMS: 300000})
-	if got := c2.idleFallback(); got != 600*time.Second {
-		t.Errorf("未配置时应回落 max(timeout,10min)：得 %v", got)
-	}
-	c3 := NewOpenAiClient(ClientConfig{TimeoutMS: 900000})
-	if got := c3.idleFallback(); got != 900*time.Second {
-		t.Errorf("未配置且 timeout 更大时应取 timeout：得 %v", got)
+	c := NewOpenAiClient(ClientConfig{Model: "m"})
+	msgs := []types.Message{{Role: "assistant", Content: types.CompressInstructionMarker}}
+	b, _ := c.buildBody(msgs, []types.ToolSpec{{Name: "bash"}}, true)
+	if !strings.Contains(string(b), `"tool_choice":"auto"`) {
+		t.Errorf("body = %s", b)
 	}
 }

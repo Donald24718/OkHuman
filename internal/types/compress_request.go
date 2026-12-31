@@ -1,21 +1,28 @@
-// 压缩轮请求的共享字面量与判据。放这里的原因和原先的压缩标记一样：生成方在
-// internal/context，识别方在 internal/llm（FakeLLM 要按形状分流），两边必须同一份。
+// 压缩轮请求的识别判据。放这里的原因不变：生成方在 internal/context，识别方在
+// internal/llm（FakeLLM 按形状分流），两边必须同一份。
 package types
 
-// CompressSystemPrompt 压缩轮的 system，整段只有这一句（2026-12-13 主人定）。
-// 为什么不复用主循环那套 system：这个引擎把工具说明与 <tool_call> 的写法渲染在
-// system 块里（serve/chat_template.jinja），带着它们做压缩，模型就会去模仿那个形状 —
-// 实测产出过一条"总结"其实就是写成正文的一次工具调用（2026-12-13 07:39 那次）。
-const CompressSystemPrompt = "你是一个文本总结大师。"
+import "strings"
 
-// IsCompressRequest 这次请求是不是压缩轮。判据取 system 正文：它唯一，且不出现在任何
-// 历史消息里。主循环也发 system（那份很长），靠整段相等区分。
-// 只有测试侧用它（llm.FakeLLM 按形状分流、context 的压缩输入守卫）：生产路径不看请求
-// 形状，走的是"能不能关思考"那条接口判定（llm.NoThinkStreamer）。
+// CompressInstructionMarker 压缩轮那条追加指令的开头。
+//
+// 2026-12-23 请求形状重做（主人定）：压缩轮**复用主循环那份请求**——同一个 system、
+// 同样的工具声明、同样的历史，只在末尾追加这一条 user 指令（G7 起；曾经是 assistant）。原因是前缀：旧形状自带
+// 一句 system、不带工具、不带历史，与主循环没有共同前缀，实测 30 次压缩
+// cached_tokens 全为 0，每次都是约 7 万 token 的冷读（compress-trace 全量）。
+const CompressInstructionMarker = "（压缩轮）"
+
+// IsCompressRequest 这次请求是不是压缩轮。判据取末条 **user** 正文的开头（压缩指令是
+// user，见 G7）：主循环不会发以它开头的用户消息；压缩指令用专用前缀。
+// 生产路径（llm.buildBody）与测试侧（llm.FakeLLM）都用它。
 func IsCompressRequest(messages []Message) bool {
-	if len(messages) == 0 || messages[0].Role != "system" {
+	if len(messages) == 0 {
 		return false
 	}
-	s, ok := messages[0].Content.(string)
-	return ok && s == CompressSystemPrompt
+	last := messages[len(messages)-1]
+	if last.Role != "user" {
+		return false
+	}
+	s, ok := last.Content.(string)
+	return ok && strings.HasPrefix(s, CompressInstructionMarker)
 }

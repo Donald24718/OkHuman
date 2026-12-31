@@ -4,52 +4,58 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
-
-	"okhuman/internal/config"
-	"okhuman/internal/llm"
 )
 
-// 写端点的来源守卫：API 无鉴权，浏览器同源策略是唯一屏障，而跨站"简单请求"
-// （POST + text/plain）不触发 preflight，能直接打到 127.0.0.1 让 agent 执行指令。
-func TestWriteEndpointsRejectForeignOrigin(t *testing.T) {
-	cfg := config.Default()
-	cfg.Data.Dir = t.TempDir()
-	a := CreateAgentState(cfg, llm.NewFakeLLM([]llm.FakeStep{}), "sys", []PromptFileInfo{}, true, "")
-	st := NewAppState(cfg, t.TempDir(), a)
-	ap := New(st, nil)
+// 写端点原有的 Origin/Host 两道守卫在 1d81b3d（2026-12-24，主人定：Host 白名单换
+// token）被令牌鉴权整体取代：Origin/Host 不再被参考，关卡是 Bearer 令牌。
+// 本文件钉的是这条后继语义（旧断言矩阵「本机无 Origin 放行 / 跨站 403」已不成立）：
+//   - 无头（Host/Origin 任意组合）→ 401
+//   - 错令牌（Origin 同样不影响）→ 401
+//   - 正确令牌 → 跨站也放行：Origin 不再是关卡
+//   - 页面渲染要发的四个静态 GET（/、/favicon.ico、/marked.min.js、/sanitize.js）
+//     仍无头 200（浏览器对导航/子资源请求带不上自定义头）
+//
+// 端点 × 令牌的完整矩阵在 auth_test.go；这里只补验「Origin 维度」——
+// 防止将来有人把 Origin/Host 判断悄悄加回来（那会挡住带令牌的跨站调用方）。
+func TestTokenGateReplacesOriginGuard(t *testing.T) {
+	ap, _ := authApp(t, testToken)
 
-	post := func(host, origin, ctype string) int {
+	post := func(host, origin, token string) int {
 		req := httptest.NewRequest("POST", "/reset", strings.NewReader("{}"))
 		req.Host = host
-		req.Header.Set("Content-Type", ctype)
 		if origin != "" {
 			req.Header.Set("Origin", origin)
+		}
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
 		}
 		rec := httptest.NewRecorder()
 		ap.ServeHTTP(rec, req)
 		return rec.Code
 	}
-	// 本机调用方（curl / 脚本 / QQ 桥 / 插件）不带 Origin：必须照常放行
-	if c := post("127.0.0.1:8451", "", "application/json"); c != 200 {
-		t.Errorf("本机 Host 无 Origin 应放行，得 %d", c)
+	// 非浏览器调用方（curl / 脚本 / QQ 桥 / 插件）不再有「无 Origin 放行」：
+	// 无令牌 → 401，Host 与 Origin 都不改变这一点
+	for _, host := range []string{"127.0.0.1:8451", "localhost:8451", "evil.example:8451"} {
+		for _, origin := range []string{"", "http://127.0.0.1:8451", "http://evil.example"} {
+			if c := post(host, origin, ""); c != 401 {
+				t.Errorf("无令牌、Host=%s Origin=%q 应 401，得 %d", host, origin, c)
+			}
+		}
 	}
-	if c := post("localhost:8451", "", "text/plain"); c != 200 {
-		t.Errorf("localhost 无 Origin 应放行，得 %d", c)
+	// 错令牌 → 401（跨站页面也一样）
+	if c := post("127.0.0.1:8451", "http://evil.example", "wrong-token"); c != 401 {
+		t.Errorf("错令牌应 401，得 %d", c)
 	}
-	// WebUI 同源：放行
-	if c := post("127.0.0.1:8451", "http://127.0.0.1:8451", "application/json"); c != 200 {
-		t.Errorf("本机同源应放行，得 %d", c)
+	// 正确令牌 → 跨站也放行：跨站页面带着令牌就能发带自定义头的 XHR
+	if c := post("evil.example:8451", "http://evil.example", testToken); c != 200 {
+		t.Errorf("正确令牌应放行（Origin 不再是关卡），得 %d", c)
 	}
-	// 跨站页面：拒绝（这正是恶意网页能做的事）
-	if c := post("127.0.0.1:8451", "http://evil.example", "text/plain"); c != 403 {
-		t.Errorf("跨站 Origin 应 403，得 %d", c)
-	}
-	// DNS rebinding：Host 变成外部域名指到本机
-	if c := post("evil.example:8451", "", "application/json"); c != 403 {
-		t.Errorf("Host 非本机应 403，得 %d", c)
-	}
-	// Origin 里塞本机字符串但实际不是本机同源
-	if c := post("127.0.0.1:8451", "http://127.0.0.1.evil.example", "text/plain"); c != 403 {
-		t.Errorf("伪冒本机前缀的 Origin 应 403，得 %d", c)
+	// 四个开放静态 GET 仍无头 200
+	for _, path := range []string{"/", "/favicon.ico", "/marked.min.js", "/sanitize.js"} {
+		rec := httptest.NewRecorder()
+		ap.ServeHTTP(rec, httptest.NewRequest("GET", path, nil))
+		if rec.Code != 200 {
+			t.Errorf("%s 无头应仍 200，得 %d", path, rec.Code)
+		}
 	}
 }

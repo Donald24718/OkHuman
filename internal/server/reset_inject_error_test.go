@@ -16,6 +16,7 @@ import (
 
 func TestResetReportsInjectCleanupFailure(t *testing.T) {
 	cfg := config.Default()
+	cfg.Server.AuthToken = testToken
 	dir := t.TempDir()
 	cfg.Data.Dir = dir
 	a := CreateAgentState(cfg, llm.NewFakeLLM(nil), "sys", []PromptFileInfo{}, true, "")
@@ -40,9 +41,8 @@ func TestResetReportsInjectCleanupFailure(t *testing.T) {
 	ap.state.mu.Unlock()
 
 	req := httptest.NewRequest(http.MethodPost, "/reset", nil)
-	req.Host = "localhost:" + itoa(cfg.Server.Port) // 过 Host 白名单（见 origin_guard_test）
 	w := httptest.NewRecorder()
-	ap.ServeHTTP(w, req)
+	serveAuth(ap, w, req)
 	if w.Code != http.StatusOK {
 		t.Fatalf("code=%d body=%s", w.Code, w.Body.String())
 	}
@@ -61,5 +61,43 @@ func TestResetReportsInjectCleanupFailure(t *testing.T) {
 	msg, _ := out["inject_error"].(string)
 	if msg == "" {
 		t.Errorf("删不掉的收件目录必须在响应里可见：%s", w.Body.String())
+	}
+}
+
+// 成功路径同样不许归零（v3 的改动）：/reset 把收件目录整个 RemoveAll 了，但序号继续单调 ——
+// 会话里仍被引用的旧 inj-N 不会再被新附件盖住（server.go 里那条"这时不能归零"的注释才是准的）。
+func TestResetSuccessKeepsInjectSeqMonotonic(t *testing.T) {
+	cfg := config.Default()
+	cfg.Server.AuthToken = testToken
+	dir := t.TempDir()
+	cfg.Data.Dir = dir
+	a := CreateAgentState(cfg, llm.NewFakeLLM(nil), "sys", []PromptFileInfo{}, true, "")
+	st := NewAppState(cfg, dir, a)
+	ap := New(st, nil)
+
+	if err := os.MkdirAll(ap.injectDirOf(), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ap.injectDirOf(), "inj-7"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ap.state.mu.Lock()
+	ap.state.InjectSeq = 7
+	ap.state.mu.Unlock()
+
+	req := httptest.NewRequest(http.MethodPost, "/reset", nil)
+	rec := httptest.NewRecorder()
+	serveAuth(ap, rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("期望 200，实得 %d body=%s", rec.Code, rec.Body.String())
+	}
+	if _, err := os.Stat(filepath.Join(ap.injectDirOf(), "inj-7")); !os.IsNotExist(err) {
+		t.Fatal("收件目录没清掉")
+	}
+	ap.state.mu.Lock()
+	got := ap.state.InjectSeq
+	ap.state.mu.Unlock()
+	if got != 7 {
+		t.Fatalf("清干净了也不该归零：期望 7，实得 %d", got)
 	}
 }

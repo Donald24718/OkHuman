@@ -19,6 +19,7 @@ import (
 // 不得逐条记——实测启动 4 分钟就有 196 行访问日志，把要查的东西全冲掉了。
 func TestAccessLogRecordsEndpoints(t *testing.T) {
 	cfg := config.Default()
+	cfg.Server.AuthToken = testToken
 	cfg.Data.Dir = t.TempDir()
 	a := CreateAgentState(cfg, llm.NewFakeLLM(nil), "sys", []PromptFileInfo{}, true, "")
 	st := NewAppState(cfg, t.TempDir(), a)
@@ -26,7 +27,7 @@ func TestAccessLogRecordsEndpoints(t *testing.T) {
 	var lines []string
 	st.Log = func(m string) { mu.Lock(); lines = append(lines, m); mu.Unlock() }
 	ap := New(st, nil)
-	srv := httptest.NewServer(ap)
+	srv := httptest.NewServer(authAs(ap))
 	defer srv.Close()
 
 	// 高频端点连打 200 次：汇总行按时间窗（一小时）触发，不看次数，所以这里
@@ -77,6 +78,7 @@ func TestAccessLogRecordsEndpoints(t *testing.T) {
 // 现在建立与结束各一行。
 func TestAccessLogSSEOpenAndClose(t *testing.T) {
 	cfg := config.Default()
+	cfg.Server.AuthToken = testToken
 	cfg.Data.Dir = t.TempDir()
 	a := CreateAgentState(cfg, llm.NewFakeLLM(nil), "sys", []PromptFileInfo{}, true, "")
 	st := NewAppState(cfg, t.TempDir(), a)
@@ -84,7 +86,7 @@ func TestAccessLogSSEOpenAndClose(t *testing.T) {
 	var lines []string
 	st.Log = func(m string) { mu.Lock(); lines = append(lines, m); mu.Unlock() }
 	ap := New(st, nil)
-	srv := httptest.NewServer(ap)
+	srv := httptest.NewServer(authAs(ap))
 	defer srv.Close()
 
 	res, err := srv.Client().Get(srv.URL + "/events")
@@ -117,6 +119,7 @@ func TestAccessLogSSEOpenAndClose(t *testing.T) {
 // 改动扛得住重启，重启后配置回退且日志里查不到任何痕迹。
 func TestConfigSaveFailureIsReported(t *testing.T) {
 	cfg := config.Default()
+	cfg.Server.AuthToken = testToken
 	cfg.Data.Dir = t.TempDir()
 	a := CreateAgentState(cfg, llm.NewFakeLLM(nil), "sys", []PromptFileInfo{}, true, "")
 	st := NewAppState(cfg, t.TempDir(), a)
@@ -125,7 +128,7 @@ func TestConfigSaveFailureIsReported(t *testing.T) {
 	ap := New(st, &Hooks{OnConfigSaved: func(patch map[string]interface{}) error {
 		return errors.New("read-only file system")
 	}})
-	srv := httptest.NewServer(ap)
+	srv := httptest.NewServer(authAs(ap))
 	defer srv.Close()
 
 	body, _ := json.Marshal(map[string]interface{}{"patch": map[string]interface{}{"llm": map[string]interface{}{"model": "新模型"}}})
@@ -153,7 +156,7 @@ func TestConfigSaveFailureIsReported(t *testing.T) {
 	}
 	// 成功路径：saved=true 且不带 warning
 	ap2 := New(st, &Hooks{OnConfigSaved: func(patch map[string]interface{}) error { return nil }})
-	srv2 := httptest.NewServer(ap2)
+	srv2 := httptest.NewServer(authAs(ap2))
 	defer srv2.Close()
 	res2, err := srv2.Client().Post(srv2.URL+"/config", "application/json", bytes.NewReader(body))
 	if err != nil {

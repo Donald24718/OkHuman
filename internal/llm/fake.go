@@ -3,9 +3,8 @@
 //
 //	step {Type:"text", Text}            → 普通回复
 //	step {Type:"tool", Name, Args}      → 发起工具调用
-//	step {Type:"compress", Text}        → 压缩请求的总结输出：按请求形状分流（system 正文等于
-//	                                       types.CompressSystemPrompt 才算压缩轮），按调用顺序取走
-//	                                       下一个压缩步骤；没有压缩步骤时用默认正文。
+//	step {Type:"compress", Text}        → 压缩请求的总结输出：按末条 user 的「（压缩轮）」前缀分流，
+//	                                       按调用顺序取走下一个压缩步骤；没有压缩步骤时用默认正文。
 package llm
 
 import (
@@ -25,6 +24,7 @@ import (
 type FakeStep struct {
 	Type      string                 // text | tool | compress
 	Text      string                 // text: 回复正文；compress: 总结（"" = 用默认模板）
+	Tool      string                 // compress: 只调这个工具、不写正文（判废用例用）
 	Reasoning *string                // 思考增量（可选）
 	Name      string                 // tool: 工具名
 	Args      map[string]interface{} // tool: 工具参数
@@ -36,11 +36,11 @@ type FakeLLM struct {
 	mu       sync.Mutex
 	steps    []FakeStep
 	Requests [][]types.Message // 所有收到的请求（深拷贝，断言用）
-	// NoThinkingCalls 走了 CompleteStreamNoThinking 的次数。压缩轮必须走那条路，
-	// 这条计数就是它的证据；没有计数，"我关了吗"只能靠读代码猜。
-	NoThinkingCalls int
-	ChunkDelayMS    int // 流式增量间隔 ms（测试可调，默认 0 = 立即）
-	PreDelayMS      int // 首块前延迟 ms（模拟真实 LLM prefill/思考耗时，测试可调，默认 0）
+	// ToolsSeen 每次请求收到的工具声明条数（按调用顺序）。压缩轮必须与主循环同一份
+	// 工具表——前缀复用才成立，这条计数就是证据（2026-12-23）。
+	ToolsSeen    []int
+	ChunkDelayMS int // 流式增量间隔 ms（测试可调，默认 0 = 立即）
+	PreDelayMS   int // 首块前延迟 ms（模拟真实 LLM prefill/思考耗时，测试可调，默认 0）
 	// lastCompress：压缩步骤用完时重复它（见 findCompressStep）
 	lastCompress    FakeStep
 	hasLastCompress bool
@@ -51,9 +51,9 @@ func NewFakeLLM(steps []FakeStep) *FakeLLM {
 	return &FakeLLM{steps: steps, Requests: [][]types.Message{}}
 }
 
-// isCompress 这次请求是不是压缩轮（判据是 system，见 types.IsCompressRequest）。
-// 旧实现按末条消息的 "[压缩:history]" 前缀分流；2026-12-13 请求形状重做后那个前缀
-// 不存在了，scope 也不再出现在请求里。
+// isCompress 这次请求是不是压缩轮（判据见 types.IsCompressRequest：末条 user 指令的开头）。
+// 2026-12-13 那版按 system 分流，2026-12-23 形状改成"复用主循环请求 + 追加一条指令"，
+// system 与主循环相同、不能再当判据。
 func (f *FakeLLM) isCompress(messages []types.Message) bool {
 	return types.IsCompressRequest(messages)
 }
@@ -115,15 +115,18 @@ func (f *FakeLLM) buildResponse(step FakeStep) *types.Response {
 	}
 }
 
-// compressResponse 压缩请求响应（按 scope 取步骤；无 scope 匹配时退回任意 compress 步骤）
+// compressResponse 压缩轮响应。步骤带 Tool 就只回工具调用、不写正文——那是压缩侧
+// 必须判废重试的形状（模型在"照带工具声明"的请求里会模仿它，2026-12-23 主人定判据）。
 func (f *FakeLLM) compressResponse() *types.Response {
 	step, ok := f.findCompressStep()
+	if ok && step.Tool != "" {
+		return f.buildResponse(FakeStep{Type: "tool", Name: step.Tool, Args: step.Args, Reasoning: step.Reasoning})
+	}
 	text := "FakeLLM 压缩总结（保留关键信息，长度可控）"
 	if ok && step.Text != "" {
 		text = step.Text
 	}
-	// Reasoning 默认就是 nil —— 新压缩请求关了思考，正常不该带出思考；带上它只为
-	// 那几条"客户端不支持关思考时思考也不计入正文"的守卫测试。
+	// Reasoning 带上只为那几条"思考不算正文"的守卫测试；正常步骤不给。
 	return &types.Response{Content: text, ReasoningContent: step.Reasoning,
 		FinishReason: types.StringPtr("stop"), Usage: fakeUsage()}
 }
@@ -173,12 +176,13 @@ func sleepCtx(ctx context.Context, ms int) error {
 	}
 }
 
-// Complete 是 fake 自己的非流式出口：压缩请求统一走这里（Requests 只记一次），
-// 也有测试直接调。它**不是 LlmClient 契约的一部分**（契约只有 CompleteStream）。
+// Complete 是 fake 自己的非流式出口：也有测试直接调。它**不是 LlmClient 契约的一部分**
+// （契约只有 CompleteStream），压缩轮生产路径走的就是契约那条。
 func (f *FakeLLM) Complete(ctx context.Context, messages []types.Message, tools []types.ToolSpec) (*types.Response, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.Requests = append(f.Requests, deepCopyMessages(messages))
+	f.ToolsSeen = append(f.ToolsSeen, len(tools))
 	if f.isCompress(messages) {
 		return f.compressResponse(), nil
 	}
@@ -187,16 +191,7 @@ func (f *FakeLLM) Complete(ctx context.Context, messages []types.Message, tools 
 
 // CompleteStream 流式：按 4 字符一块发 reasoning → content 增量（模拟 llama.cpp 行为），
 // 返回与 Complete 一致的聚合响应。ctx cancel → 立即抛错（模拟客户端断连）。
-// CompleteStreamNoThinking 实现 llm.NoThinkStreamer。走的是同一条路径（夹具不生成真实
-// 请求体，"关思考"的线上证据由 internal/llm 那边的 wire 测试钉），这里只把"调用方确实
-// 走了这条"记成计数。
-func (f *FakeLLM) CompleteStreamNoThinking(ctx context.Context, messages []types.Message, onDelta func(types.Delta), idleMs int) (*types.Response, error) {
-	f.mu.Lock()
-	f.NoThinkingCalls++
-	f.mu.Unlock()
-	return f.CompleteStream(ctx, messages, nil, onDelta, idleMs)
-}
-
+// 压缩轮 2026-12-23 起也走这里（不再有关思考那条支线）。
 func (f *FakeLLM) CompleteStream(ctx context.Context, messages []types.Message, tools []types.ToolSpec, onDelta func(types.Delta), idleMs int) (*types.Response, error) {
 	// 压缩请求委托给 Complete（保持既有 FakeLLM 压缩行为 + 单次记录）。
 	// 判断放在 Requests 记录之前：压缩请求只由 Complete 记一次，避免 CompleteStream
@@ -205,14 +200,24 @@ func (f *FakeLLM) CompleteStream(ctx context.Context, messages []types.Message, 
 		// 压缩请求也走流式：按脚本吐增量（OnDelta → 压缩事件流），响应仍由 Complete 出
 		// （Requests 仍只记一次，既有断言不破）。
 		if step, ok2 := f.peekCompressStep(); ok2 && onDelta != nil {
+			// 与主循环那条增量同一规则：每块之前查 ctx、块间按 ChunkDelayMS 可被取消
+			// （2026-12-30 六项之 6）。旧实现这里完全不看 ctx，于是"压缩流被 /stop 打断"
+			// 在夹具里根本不可能发生——相关测试只会假通过。
 			for _, d := range step.Deltas {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
 				onDelta(d)
+				if err := sleepCtx(ctx, f.ChunkDelayMS); err != nil {
+					return nil, err
+				}
 			}
 		}
 		return f.Complete(ctx, messages, tools)
 	}
 	f.mu.Lock()
 	f.Requests = append(f.Requests, deepCopyMessages(messages))
+	f.ToolsSeen = append(f.ToolsSeen, len(tools)) // 与 Requests 同下标
 	step := f.nextStep()
 	f.mu.Unlock()
 

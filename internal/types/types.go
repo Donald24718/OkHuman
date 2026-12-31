@@ -129,6 +129,8 @@ type Response struct {
 	// BadFrames：流式响应里解析不出来的帧数（2026-10-18 复查修 2）。旧实现把畸形帧
 	// 直接跳过、不留任何痕迹 → 回复少了一截无从查起。现在计数随响应带出，并在
 	// 客户端日志里留痕；超阈值直接报错终止本轮（见 llm.MalformedStreamError）。
+	// 生产代码不读它：日志里的汇总行用的是流内累计的局部计数，不读这个字段；它只是把计数
+	// 暴露出来供测试断言。不回填给模型：上游故障变成会话内容没有对应动作。
 	BadFrames int `json:"bad_frames,omitempty"`
 }
 
@@ -225,25 +227,56 @@ type AgentEvent map[string]interface{}
 type ToolOutcome struct {
 	Text string
 	OK   bool
+	// InjectRefs 由 agent 并入同一 tool 消息的 content parts。
+	InjectRefs []string
 }
 
 // ---------- 实例消息队列 ----------
-
-// 队列条目的语义类型。
 const (
-	QueueKindUser     = "user"      // 用户消息（/enqueue、心跳、定时任务）
-	QueueKindBGNotice = "bg_notice" // 后台任务完成通知
+	QueueKindUser      = "user"
+	QueueKindBGNotice  = "bg_notice"
+	QueueKindHeartbeat = "heartbeat"
 )
 
-// QueuedMessage 实例消息队列的一条（2026-10-25）：取代旧的裸 string。
-//
-// 旧实现里"用户追加消息"与"后台完成通知"混在同一条 []string 队列里，
-// 消费方只能靠 strings.HasPrefix(text, "（系统通知：后台任务完成") 猜语义
-// ——文案一改判定就静默失效，正文恰好以那句话开头就被贴错标签。
-// 语义挪进 Kind 字段后，Text 是什么都不影响判定。
-//
-// 对外契约不变：/queue、/status、/events hello 里的 queued 仍是字符串数组
-// （见 server.queuedTexts）。
+// IsNoticeKind：队列里属于「系统写进来的话」的那几类。它们不写成 user/assistant 消息，
+// 而是成对写进 system_notice 容器（见 SystemNoticePair）——assistant 只装模型自己写的正文。
+// 第三方与系统的提示一律走 tool 信封。
+
+// system_notice 容器：kind 词表只在这里定义（WebUI 与测试按它断言，G3）。
+const SystemNoticeTool = "system_notice"
+
+const (
+	NoticeHeartbeat = QueueKindHeartbeat
+	NoticeBGNotice  = QueueKindBGNotice
+	NoticeDoomWarn  = "doom_warn"
+	NoticeDoomStop  = "doom_stop"
+	NoticeOrphan    = "orphan_tool"
+	// 注入型（不是队列项，不经 IsNoticeKind）：历史摘要与状态层内容也走同一对容器，
+	// 于是载荷里除开头那条提示词外不再有任何 role=system（严格的 chat template 只允许一条）。
+	NoticeSummary = "summary"
+	NoticeState   = "state_snapshot"
+)
+
+// IsNoticeKind 队列项是否属于通知类（落会话时写容器，不写 user 消息）。
+func IsNoticeKind(kind string) bool {
+	return kind == NoticeHeartbeat || kind == NoticeBGNotice
+}
+
+func SystemNoticeArgs(kind string) string { return `{"kind":"` + kind + `"}` }
+
+// SystemNoticePair 一对容器消息：assistant{tool_calls:[system_notice]} + tool 结果。
+// id 由调用方给（Manager 的 sys-* 计数器；孤儿结果复用 result 自带的 tool_call_id）。
+func SystemNoticePair(id, kind string, content Content) []RawEntry {
+	cid := id
+	return []RawEntry{
+		// Content 必须是空串而不是缺省：落盘时缺省会写成 "content": null，而载入侧的校验
+		// 只接受字符串或数组 → 整份会话被拒、从空会话开始（丢的不是这一条，是整条）。
+		{Role: "assistant", Content: "", ToolCalls: []ToolCall{{ID: cid, Type: "function",
+			Function: Function{Name: SystemNoticeTool, Arguments: SystemNoticeArgs(kind)}}}},
+		{Role: "tool", ToolCallID: &cid, Content: content},
+	}
+}
+
 type QueuedMessage struct {
 	Text string `json:"text"`
 	Kind string `json:"kind"`
@@ -257,12 +290,9 @@ type PendingBackgroundTask struct {
 	ToolName   string
 	StartedAt  int64
 	Settled    bool
-	SettledAt  int64
 	DurationMs int64
 	OK         bool
 	Result     string
-	// Notified settle 通知已入队（2026-09-14：与用户追加同一队列）
-	Notified bool
 }
 
 // BackgroundStartArgs 工具转后台时的回调参数
@@ -291,13 +321,22 @@ func AsParts(c Content) []ContentPart {
 	// 只认第一种会让重启后的附件消息静默变成空正文：按 0 字符计预算、拼给模型时
 	// 整段消失，而且没有任何报错（2026-11-13 第四轮审计）。
 	if arr, ok := c.([]interface{}); ok {
-		b, err := json.Marshal(arr)
-		if err != nil {
-			return nil
-		}
-		var ps []ContentPart
-		if err := json.Unmarshal(b, &ps); err != nil {
-			return nil
+		ps := make([]ContentPart, 0, len(arr))
+		for i, elem := range arr {
+			var p ContentPart
+			b, merr := json.Marshal(elem)
+			var err error = merr
+			if merr == nil {
+				err = json.Unmarshal(b, &p)
+			}
+			if err != nil {
+				// 单个坏元素不拖垮整段（2026-12-30 审计：旧式整段静默变 nil，
+				// 消息按 0 字符计预算、拼给模型时整段消失）。对齐 persist 的
+				// entryFromJSON 口径：保数据、降级成文本存根。
+				ps = append(ps, TextPart(fmt.Sprintf("（内容元素 %d 解析失败：%v）", i, err)))
+				continue
+			}
+			ps = append(ps, p)
 		}
 		return ps
 	}

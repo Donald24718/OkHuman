@@ -1,0 +1,19 @@
+{
+  "_说明": "必填键清单（键名以此为准）。值都是占位符：照本机的服务与端口填。data_root 也可用环境变量 OKHUMAN_DATA_ROOT 覆盖（优先），两处都没有时闸门一律按读不到处理。",
+  "data_root": "<实例数据目录的上一级>",
+  "services": [
+    {
+      "name": "<服务名，常就是端口号>",
+      "match": [
+        "<对 /proc/<pid>/cmdline 的子串，多进程就多个>"
+      ],
+      "protected": false,
+      "gates": [
+        {
+          "url": "http://127.0.0.1:<实例端口>/status",
+          "field": "running"
+        }
+      ]
+    }
+  ]
+}

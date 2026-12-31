@@ -1,0 +1,8 @@
+{
+  "listen": ":8610",
+  "ring_seconds": 120,
+  "miss_window_min": 15,
+  "tts_url": "<本机 TTS 端点，如 http://127.0.0.1:<TTS端口>/tts；省略或 \"off\" 禁用 TTS>",
+  "data_file": "data/alarms.json",
+  "sound_dir": "sounds"
+}

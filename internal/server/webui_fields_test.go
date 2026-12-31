@@ -13,6 +13,8 @@ import (
 	"sort"
 	"strings"
 	"testing"
+
+	"okhuman/webui"
 )
 
 // TestWebUICompressEventFields 后端 agent.go 的压缩事件监听器发出的键 ↔ 前端
@@ -37,7 +39,7 @@ func TestWebUICompressEventFields(t *testing.T) {
 	}
 
 	// 前端：case "compress" 分支里读的 data.<键>
-	html := readSource(t, filepath.Join(root, "webui", "index.html"))
+	html := embeddedIndex(t)
 	j := strings.Index(html, `case "compress": {`)
 	if j < 0 {
 		t.Fatalf("找不到前端压缩事件分支：前端改结构了，这个守卫要跟着改")
@@ -72,7 +74,7 @@ func TestWebUIStatusCompressCard(t *testing.T) {
 	if len(sent) < 5 {
 		t.Fatalf("CompressLogEntry 只取到 %d 个 json 键，取法失效了", len(sent))
 	}
-	html := readSource(t, filepath.Join(projectRoot(t), "webui", "index.html"))
+	html := embeddedIndex(t)
 	i := strings.Index(html, `$("stCompress").innerHTML`)
 	if i < 0 {
 		t.Fatalf("找不到压缩历史卡片：前端改结构了，这个守卫要跟着改")
@@ -104,6 +106,15 @@ func keysOf(m map[string]bool) []string {
 	return out
 }
 
+func embeddedIndex(t *testing.T) string {
+	t.Helper()
+	b, err := webui.FS.ReadFile("index.html")
+	if err != nil {
+		t.Fatalf("嵌入的 index.html 读不到：%v", err)
+	}
+	return string(b)
+}
+
 func readSource(t *testing.T, path string) string {
 	t.Helper()
 	b, err := os.ReadFile(path)
@@ -129,7 +140,7 @@ func projectRoot(t *testing.T) string {
 func TestWebUISummaryFields(t *testing.T) {
 	root := projectRoot(t)
 	chatSrc := readSource(t, filepath.Join(root, "internal", "server", "handlers_chat.go"))
-	html := readSource(t, filepath.Join(root, "webui", "index.html"))
+	html := embeddedIndex(t)
 	for _, c := range []struct {
 		what      string // 端点
 		handlerAt string // 后端处理函数的定位串
@@ -179,6 +190,49 @@ func TestWebUISummaryFields(t *testing.T) {
 		}
 		if used < 4 {
 			t.Fatalf("%s：只核到 %d 个前端字段引用，多半是渲染变了", c.what, used)
+		}
+	}
+}
+
+// TestWebUIUnclosedRoundEvents 三个「本轮未收尾」标记——/stop → stopped、LLM 流中途
+// 报错 → partial_kept、max_tokens 掐断 → truncated——都由 agent.go 的 keepPartial
+// 统一发出（{"type": event, "chars": N}），前端必须消费它们并在界面上标出这轮没收尾。
+// 2026-12-30 之前 truncated / partial_kept 在前端没有消费方，帧被静默丢弃，
+// 界面上完全看不出「这轮没收尾」。
+func TestWebUIUnclosedRoundEvents(t *testing.T) {
+	root := projectRoot(t)
+
+	// 后端：keepPartial 的发射行就是全部载荷（键集若变，这个守卫要跟着改）
+	agentSrc := readSource(t, filepath.Join(root, "internal", "agent", "agent.go"))
+	if i := strings.Index(agentSrc, `emit(types.AgentEvent{"type": event, "chars":`); i < 0 {
+		t.Fatalf("找不到 keepPartial 的发射行：后端改结构了，这个守卫要跟着改")
+	}
+
+	// 前端：注册两个事件名 + handleChatEvent 有分支 + 分支读的 data.* ⊆ {chars}
+	html := embeddedIndex(t)
+	for _, name := range []string{"truncated", "partial_kept"} {
+		if !strings.Contains(html, `on("`+name+`"`) {
+			t.Errorf("前端 eventsFor 未注册 %s：该帧会被静默丢弃", name)
+		}
+		j := strings.Index(html, `case "`+name+`":`)
+		if j < 0 {
+			t.Errorf("前端 handleChatEvent 没有 %s 分支", name)
+			continue
+		}
+		end := strings.Index(html[j:], "\n    case \"")
+		if end < 0 {
+			t.Errorf("找不到 %s 分支的终点", name)
+			continue
+		}
+		used := false
+		for _, m := range regexp.MustCompile(`\bdata\.([a-z_][a-z_0-9]*)`).FindAllStringSubmatch(html[j:j+end], -1) {
+			used = true
+			if m[1] != "chars" {
+				t.Errorf("前端 %s 分支读了 data.%s：后端只发 chars（与 type）", name, m[1])
+			}
+		}
+		if !used {
+			t.Errorf("前端 %s 分支没读任何 data.*：事件名注册了却不用，多半渲染丢了", name)
 		}
 	}
 }

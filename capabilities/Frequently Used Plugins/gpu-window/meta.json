@@ -1,0 +1,1 @@
+{"name":"gpu-window","summary":"用驱动的进程级 checkpoint 把某个服务占的显存临时换出到内存，让一张卡分时轮流给多个服务用（进程不死、权重与 KV 不丢）。README 只做路由：use（用法/pid 来源/编译取法/退出码）、config（config.json 结构与闸门规则、match 子串的坑）、limits（什么时候不能切、切了会怎样、排障表）。卡、服务名册、实测成本、哪个后端不能还原都在 host.md（不进 git）。","keywords":"显存 让卡 换出 换回 checkpoint 分时 槽位 显存归属 pid nvidia-smi 闸门 令牌 protected GPU 推理后端 冷启动"}

@@ -1,0 +1,4 @@
+# 编译产物（go build 可再生，2026-11-12 起不入库）
+/okhuman-qq-bridge
+# 迁移前日志存档（本机文件）
+archive/

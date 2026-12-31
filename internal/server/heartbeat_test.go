@@ -13,7 +13,7 @@ import (
 
 // postJSON 向内存中的 App 发 POST 并解码响应（配置热更测试用）
 func postJSON(ap http.Handler, path string, body interface{}, out interface{}) int {
-	srv := httptest.NewServer(ap)
+	srv := httptest.NewServer(authAs(ap))
 	defer srv.Close()
 	b, _ := json.Marshal(body)
 	req, _ := http.NewRequest(http.MethodPost, srv.URL+path, bytes.NewReader(b))
@@ -86,6 +86,7 @@ func TestHeartbeatStatusNextDue(t *testing.T) {
 // agent 变成自循环烧 LLM，是这套功能最危险的误配。
 func TestHeartbeatConfigHotUpdate(t *testing.T) {
 	cfg := config.Default()
+	cfg.Server.AuthToken = testToken
 	cfg.Data.Dir = t.TempDir()
 	a := CreateAgentState(cfg, llm.NewFakeLLM(nil), "sys", []PromptFileInfo{}, true, "")
 	st := NewAppState(cfg, t.TempDir(), a)
@@ -122,12 +123,13 @@ func TestHeartbeatConfigHotUpdate(t *testing.T) {
 // （WebUI 配置页按 CFG_SCHEMA 从 global 取值渲染；段缺失 → 三项控件全是空值）。
 func TestHeartbeatConfigVisibleToUI(t *testing.T) {
 	cfg := config.Default()
+	cfg.Server.AuthToken = testToken
 	cfg.Data.Dir = t.TempDir()
 	a := CreateAgentState(cfg, llm.NewFakeLLM(nil), "sys", []PromptFileInfo{}, true, "")
 	st := NewAppState(cfg, t.TempDir(), a)
 	ap := New(st, nil)
 
-	srv := httptest.NewServer(ap)
+	srv := httptest.NewServer(authAs(ap))
 	defer srv.Close()
 	var out map[string]interface{}
 	req, _ := http.NewRequest(http.MethodGet, srv.URL+"/config", nil)
@@ -172,6 +174,7 @@ func containsStr(xs []interface{}, want string) bool {
 // 调用方（尤其 agent 自己 curl）完全看不出来。
 func TestHeartbeatConfigTypeGuard(t *testing.T) {
 	cfg := config.Default()
+	cfg.Server.AuthToken = testToken
 	cfg.Data.Dir = t.TempDir()
 	a := CreateAgentState(cfg, llm.NewFakeLLM(nil), "sys", []PromptFileInfo{}, true, "")
 	st := NewAppState(cfg, t.TempDir(), a)

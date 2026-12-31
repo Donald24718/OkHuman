@@ -1,7 +1,0 @@
-/okhuman-qq-bridge
-/data/
-/config.json
-*.log
-
-*.bak-*
-qq-channel

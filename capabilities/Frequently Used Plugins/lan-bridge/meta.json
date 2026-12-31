@@ -1,0 +1,5 @@
+{
+  "summary": "局域网桥插件：手机浏览器访问本机 OkHuman 实例 WebUI 的唯一对外入口——主程序只监听 127.0.0.1 且零鉴权，本插件代它监听局域网，token 登录（HttpOnly cookie / Bearer）+ 多上游原样转发（无端点白名单，2026-12-25 取消）+ SSE 逐块不缓冲转发 + cookie 选实例；主程序零改动。母文档只做路由——构建启停与 config→run.md；鉴权/转发边界/切实例/Origin 改写/测试→forward.md；手机接入与已知边界（明文、4G 不可达、无推送、布局挤）→phone.md；连不上/502/403/反复登录页/跨机入口→trouble.md。",
+  "keywords": "局域网 手机 访问 webui 对外 入口 桥 token 登录 白名单 内网 http https 手机浏览器打开 从另一台拿文件 局域网拿文件 手机访问WebUI lan-bridge",
+  "updated_at": "2026-12-27"
+}

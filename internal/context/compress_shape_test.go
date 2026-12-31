@@ -1,14 +1,18 @@
-// 压缩轮的输入形状（2026-12-13 主人定的那三条消息）。这里钉的是：转写里不该出现的
-// 东西（思考、图像字节、序号）真的没有，以及请求里 system 只有一句、要求放最后、
-// 走的是关思考那条调用。线上开关（chat_template_kwargs）由 internal/llm 的 wire 测试钉。
+// 压缩轮的输入形状（2026-12-23 重做：复用主循环那份请求 + 末尾追加一条指令）。
+// 钉的是：待压范围在历史前缀里、指令只给锚点不拼转写；工具声明与主循环同一份；
+// 重试的请求逐字节相同（上一次的废产物不进请求）；转写本身（预览与字符口径用）
+// 不含思考、图像字节、序号。
 package context
 
 import (
 	"context"
+	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 
 	"okhuman/internal/llm"
+	"okhuman/internal/tools"
 	"okhuman/internal/types"
 )
 
@@ -26,7 +30,7 @@ func TestTranscriptShape(t *testing.T) {
 		{Role: "tool", Content: "a.txt\nb.txt\n…（结果过大，已截断）", ToolCallID: types.StringPtr("call_1")},
 		{Role: "user", Content: "好，继续"},
 	}
-	out := Transcript(batch)
+	out := transcriptTextForTest(batch)
 
 	for _, want := range []string{
 		"以下是需要总结的对话转写。",
@@ -47,53 +51,109 @@ func TestTranscriptShape(t *testing.T) {
 	}
 }
 
-// TestCompressRequestShape 三条消息、system 只有一句、要求放最后。旧形状留下的
-// 那些补丁（"忽略之前指令"、[压缩:scope] 前缀、带工具表）必须都不在。
-func TestCompressRequestShape(t *testing.T) {
-	fake := llm.NewFakeLLM([]llm.FakeStep{{Type: "compress", Text: "总结正文"}})
-	transcript := Transcript([]types.RawEntry{{Role: "user", Content: "原始那句话"}})
-	res, err := CompressOnce(context.Background(), fake, transcript, CompressOpts{
-		Instruction: compressInstruction(30000),
-	})
-	if err != nil {
-		t.Fatal(err)
+// compressRoundFixture 一条会触发压缩的会话（口径同 compress_result_test）
+func compressRoundFixture(t *testing.T, client llm.LlmClient) *Manager {
+	t.Helper()
+	m := NewManager(client, Cfg{
+		MaxTokens: 100000, KeepRecentChars: 200, HardTruncChars: 200,
+		CharsPerToken: 1, KeepSummaries: 5, SummaryMaxChars: 30000,
+	}, "系统提示", t.TempDir())
+	for i := 0; i < 8; i++ {
+		m.AddMessage(&types.RawEntry{Role: "user", Content: fmt.Sprintf("第 %d 条记录内容%s", i, strings.Repeat("填", 60))})
+	}
+	return m
+}
+
+// TestCompressRoundReusesMainLoopPrefix 压缩请求 = 主循环那一刻那份 + 末尾一条指令。
+// 这条是 2026-12-23 那次改动的全部理由：前缀不变，引擎的 KV 缓存才还在（旧形状
+// system 不同、不带工具不带历史，实测 30 次压缩 cached_tokens 全 0）。
+func TestCompressRoundReusesMainLoopPrefix(t *testing.T) {
+	fake := llm.NewFakeLLM([]llm.FakeStep{{Type: "compress", Text: "一段正经总结"}})
+	m := compressRoundFixture(t, fake)
+	want := m.Compose() // 主循环此刻那份；压缩请求的前缀必须与它逐字节相同
+	if _, changed := m.CompressNow(); !changed {
+		t.Fatal("这次应当压缩成功")
 	}
 	if len(fake.Requests) != 1 {
-		t.Fatalf("应当只发一次请求，实际 %d 次", len(fake.Requests))
+		t.Fatalf("应只发一次请求，实际 %d 次", len(fake.Requests))
 	}
 	req := fake.Requests[0]
-	if len(req) != 3 {
-		t.Fatalf("压缩请求必须是 system + 转写 + 要求 三条，实际 %d 条", len(req))
+	if len(req) != len(want)+1 {
+		t.Fatalf("请求应是主循环那份 + 一条指令：%d 条，主循环 %d 条", len(req), len(want))
 	}
-	sys := types.AsString(req[0].Content)
-	if req[0].Role != "system" || sys != types.CompressSystemPrompt {
-		t.Fatalf("system 必须只有那一句，实际 role=%q content=%q", req[0].Role, sys)
+	if !reflect.DeepEqual(req[:len(want)], want) {
+		t.Errorf("前缀与主循环那份不一致——这次改动要省的就是这里")
 	}
-	// 只比对共享常量不够：有人往那句里加东西（主循环的规矩、示例、换行）时，常量比对
-	// 仍然相等。这里钉的是形状本身 —— 一句、短、无换行。
-	if strings.Contains(sys, "\n") || len([]rune(sys)) > 60 {
-		t.Errorf("system 必须是单独一句短句，实际 %d 字：%q", len([]rune(sys)), sys)
+	if n := fake.ToolsSeen[0]; n != len(tools.Specs()) || n == 0 {
+		t.Errorf("压缩请求必须带与主循环同一份工具声明（工具数 %d，主循环 %d）", n, len(tools.Specs()))
 	}
-	if req[1].Role != "user" || !strings.Contains(types.AsString(req[1].Content), "原始那句话") {
-		t.Fatalf("第二条必须是转写本体：%q", types.AsString(req[1].Content))
+	// system 内容与主循环那份一致已由上面的 DeepEqual 钉住；生命块里那句「压缩轮」
+	// 由 dynamic_test 钉（那里的 Manager 配了 SelfInfo，这里没有）。
+	last := types.AsString(req[len(req)-1].Content)
+	// 指令是 user（G7）：它是给模型的"要求"，不落在被说成"信息"的信封里。
+	if req[len(req)-1].Role != "user" || !strings.HasPrefix(last, types.CompressInstructionMarker) {
+		t.Fatalf("末条必须是压缩指令（判据在 types.IsCompressRequest）：%q", last)
 	}
-	last := types.AsString(req[2].Content)
-	if req[2].Role != "user" || !strings.Contains(last, "交接总结") || !strings.Contains(last, "不超过 30000 字符") {
-		t.Fatalf("第三条必须是放在最后的总结要求：%q", last)
-	}
-	if strings.Contains(last, "忽略之前") || strings.Contains(last, "[压缩:") {
-		t.Errorf("旧形状的补丁还在：%q", last)
-	}
-	// 要求里只留结构项，我自己写文档的规矩不该出现在给别人看的提示词里
-	for _, bad := range []string{"只记录可复用", "寒暄"} {
-		if strings.Contains(last, bad) {
-			t.Errorf("总结要求里不该有 %q", bad)
+	for _, wantSub := range []string{"最旧的", "不要调用任何工具", "第 0 条记录内容", "第 5 条记录内容"} {
+		if !strings.Contains(last, wantSub) {
+			t.Errorf("指令里缺 %q：%q", wantSub, last)
 		}
 	}
-	if fake.NoThinkingCalls != 1 || !res.ThinkingOff {
-		t.Fatalf("压缩必须走关思考那条调用（NoThinkingCalls=%d ThinkingOff=%v）", fake.NoThinkingCalls, res.ThinkingOff)
+	// 范围在历史前缀里，指令里不该再拼一份转写（拼回去就是把省下的 prefill 付掉）
+	if strings.Contains(last, "以下是需要总结的对话转写。") {
+		t.Errorf("指令里又拼了一份转写：%q", last)
 	}
-	if res.Text != "总结正文" {
-		t.Fatalf("正文取错：%q", res.Text)
+	// 范围止于保留窗之前：留在保留窗里的最新几条不该被算进去
+	if strings.Contains(last, "第 7 条记录内容") {
+		t.Errorf("范围越进了保留窗：%q", last)
 	}
+}
+
+// TestCompressRetryRequestsAreIdentical 重试的请求必须与上一次逐字节相同：失败那次的
+// 产物既不入会话、也不拼进下一次请求（主人 2026-12-23 明确这一条）。
+// 第一次故意只调工具不写正文（判废），第二次给正文。
+func TestCompressRetryRequestsAreIdentical(t *testing.T) {
+	fake := llm.NewFakeLLM([]llm.FakeStep{
+		{Type: "compress", Tool: "bash"},
+		{Type: "compress", Text: "第二次给的正经总结"},
+	})
+	m := compressRoundFixture(t, fake)
+	if _, changed := m.CompressNow(); !changed {
+		t.Fatal("第二次给了正文，应当成功")
+	}
+	if len(fake.Requests) != 2 {
+		t.Fatalf("应重试一次，实际 %d 次请求", len(fake.Requests))
+	}
+	if !reflect.DeepEqual(fake.Requests[0], fake.Requests[1]) {
+		t.Errorf("第二次请求不是第一次的原样重发——上一次的产品被带进去了（%d vs %d 条）",
+			len(fake.Requests[0]), len(fake.Requests[1]))
+	}
+	for _, e := range m.Session().Messages {
+		if e.Role == "assistant" {
+			t.Errorf("失败那次的产物入了会话：%+v", e)
+		}
+	}
+}
+
+// TestCompressOnceRejectsWrongShape 形状不对就在付 LLM 调用之前失败：那种请求带着
+// 一份没有上下文的指令，模型会凭空编一段总结。
+func TestCompressOnceRejectsWrongShape(t *testing.T) {
+	fake := llm.NewFakeLLM([]llm.FakeStep{{Type: "text", Text: "凭空编的总结"}})
+	// 指令必须是 user；assistant 那份是旧形状，不再认（不背旧形状）。
+	_, err := CompressOnce(context.Background(), fake,
+		[]types.Message{{Role: "assistant", Content: types.CompressInstructionMarker}}, nil, CompressOpts{})
+	if err == nil {
+		t.Fatal("形状不对必须报错")
+	}
+	if len(fake.Requests) != 0 {
+		t.Errorf("形状不对就不该付这次 LLM 调用，实际发了 %d 次", len(fake.Requests))
+	}
+}
+
+// transcriptTextForTest 生产代码只留 writeTranscriptParts（要么直接写、要么只数长度），
+// 不再维护一个"先拼一整串再丢掉"的包装；测试要的是文本本身，就在测试里拼。
+func transcriptTextForTest(batch []types.RawEntry) string {
+	var b strings.Builder
+	writeTranscriptParts(func(x string) { b.WriteString(x) }, batch)
+	return b.String()
 }

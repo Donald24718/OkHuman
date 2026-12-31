@@ -1,6 +1,6 @@
 package inject
 
-// 上下文注入附件（2026-09-11）：/inject 的持久层。
+// 上下文注入附件（2026-09-11）：内部附件侧车的持久层。
 // base64 parts 一次性写入 data.dir/inject/<id>.json 侧车文件（会话 json 只存
 // inject_ref 引用，不膨胀）；compose 组装请求时经本模块解析成真实 parts
 // （读文件 + 内存缓存）。侧车写入后不可变 → 解析确定性 → KV 前缀逐 token 稳定。
@@ -35,7 +35,9 @@ func NewResolver(dir string, onFail func(id, reason string)) *Resolver {
 	return &Resolver{dir: dir, onFail: onFail, cache: map[string][]types.ContentPart{}, stubCache: map[string][]types.ContentPart{}}
 }
 
-// Resolve id → parts。永不返回 nil（失败时返回确定性错误存根）。
+// failLocked 侧车不可用时的收口：删掉侧车、留一段会回传给 LLM 的说明、通知调用方。
+// 调用方必须持 r.mu。（此前这里是"设 reason + 层层 else + 末尾一个走不到的 return nil"，
+// 2026-11-13 复审指出那个尾巴不可达。）
 func (r *Resolver) failLocked(id, reason string) []types.ContentPart {
 	DropInjectFile(r.dir, id)
 	if r.onFail != nil {
@@ -43,10 +45,10 @@ func (r *Resolver) failLocked(id, reason string) []types.ContentPart {
 	}
 	stub := []types.ContentPart{types.TextPart(fmt.Sprintf("（附件 %s 载入失败，已移除：%s）", id, reason))}
 	r.stubCache[id] = stub
-	fmt.Printf("[inject] %s 载入失败（%s）→ 已移除，报错已回传 LLM\n", id, reason)
 	return stub
 }
 
+// Resolve id → parts。永不返回 nil（失败时返回确定性错误存根）。
 func (r *Resolver) Resolve(id string) []types.ContentPart {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -75,10 +77,6 @@ func (r *Resolver) Resolve(id string) []types.ContentPart {
 	r.cache[id] = parts
 	return parts
 }
-
-// failLocked 侧车不可用时的收口：删掉侧车、留一段会回传给 LLM 的说明、通知调用方。
-// 调用方必须持 r.mu。（此前这里是"设 reason + 层层 else + 末尾一个走不到的 return nil"，
-// 2026-11-13 复审指出那个尾巴不可达。）
 
 func parseParts(v []interface{}) ([]types.ContentPart, bool) {
 	parts := make([]types.ContentPart, 0, len(v))

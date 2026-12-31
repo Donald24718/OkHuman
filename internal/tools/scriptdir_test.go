@@ -3,6 +3,7 @@ package tools
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -45,7 +46,7 @@ func TestScriptLandsInConfiguredDirAndCleanedUp(t *testing.T) {
 	if st, _ := os.Stat(loose); st.Mode().Perm() != 0o700 {
 		t.Errorf("已存在目录应被收紧为 0700，实际 %s", st.Mode().Perm())
 	}
-	Configure(30000, 600000)
+	Configure(30000, 600000, SearchSpec{})
 	out, err := ExecuteTool("bash", map[string]interface{}{"command": "echo ok-c5"})
 	if err != nil {
 		t.Fatal(err)
@@ -92,21 +93,29 @@ func TestCleanupStaleScripts(t *testing.T) {
 func TestCleanupSkipsFallbackDir(t *testing.T) {
 	resetScriptDir(t)
 	scriptDir.Store("")
-	before := countIn(os.TempDir())
+	// 探针：放一条"若真去扫共享目录就会被清掉"的文件——CleanupStaleScripts 只清 mtime 早于
+	// 本进程启动的 okhuman-bash-*（tools.go），所以把它拨到一小时前。不比对目录快照：别人的
+	// 建/删都不影响它（小和压测里集合断言仍会被并发删除撞红），而 /tmp 里恰好没有旧文件时
+	// 只断 n==0 什么也探不到（小邻：删掉回退闸门 3/3 仍 PASS）。
+	// 名字带 pid：这台机器上常有两个副本同时验同一个 tip，固定名会让一方的 defer Remove 删掉另一方的探针（小邻）
+	probe := filepath.Join(os.TempDir(), "okhuman-bash-cleanup-probe-"+strconv.Itoa(os.Getpid()))
+	if err := os.WriteFile(probe, []byte("# probe\n"), 0o600); err != nil {
+		t.Fatalf("放探针失败：%v", err)
+	}
+	defer os.Remove(probe)
+	old := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(probe, old, old); err != nil {
+		t.Fatalf("拨旧 mtime 失败：%v", err)
+	}
 	if n := CleanupStaleScripts(); n != 0 {
 		t.Errorf("回退态不应清理任何文件，实际清了 %d", n)
 	}
-	if after := countIn(os.TempDir()); after != before {
-		t.Errorf("回退态动了共享目录：%d → %d", before, after)
+	if _, err := os.Stat(probe); err != nil {
+		t.Errorf("回退态去动共享目录了（探针被清）：%v", err)
 	}
 	if scriptDirNow() != os.TempDir() {
 		t.Errorf("回退态应落 os.TempDir()，实际 %s", scriptDirNow())
 	}
-}
-
-func countIn(dir string) int {
-	ms, _ := filepath.Glob(filepath.Join(dir, "okhuman-bash-*"))
-	return len(ms)
 }
 
 // TestSelfIDDeclaredToToolChild 身份声明走环境：跑工具的实例告诉子进程"我是谁"，
@@ -118,7 +127,9 @@ func TestSelfIDDeclaredToToolChild(t *testing.T) {
 	prevURL, hadURL := os.LookupEnv("OKHUMAN_SELF_URL")
 	prevDir, hadDir := os.LookupEnv("OKHUMAN_DATA_DIR")
 	os.Unsetenv("OKHUMAN_SELF_URL")
+	prevTok, hadTok := os.LookupEnv("OKHUMAN_AUTH_TOKEN")
 	os.Unsetenv("OKHUMAN_DATA_DIR")
+	os.Unsetenv("OKHUMAN_AUTH_TOKEN")
 	t.Cleanup(func() {
 		selfID.Store(prev) // atomic.Value 不许存 nil，空切片即"不注入"
 		if hadURL {
@@ -127,15 +138,20 @@ func TestSelfIDDeclaredToToolChild(t *testing.T) {
 		if hadDir {
 			os.Setenv("OKHUMAN_DATA_DIR", prevDir)
 		}
+		if hadTok {
+			os.Setenv("OKHUMAN_AUTH_TOKEN", prevTok)
+		}
 	})
-	Configure(30000, 600000)
-	SetSelfID(4321, filepath.Join(t.TempDir(), "data-4321"))
+	Configure(30000, 600000, SearchSpec{})
+	SetSelfID(4321, filepath.Join(t.TempDir(), "data-4321"), "tok-4321")
 	out, err := ExecuteTool("bash", map[string]interface{}{
-		"command": "printf '%s|%s\\n' \"$OKHUMAN_SELF_URL\" \"$OKHUMAN_DATA_DIR\""})
+		"command": "printf '%s|%s\\n' \"$OKHUMAN_SELF_URL\" \"$OKHUMAN_DATA_DIR\" \"$OKHUMAN_AUTH_TOKEN\""})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out, "http://127.0.0.1:4321") || !strings.Contains(out, "data-4321") {
+	// 令牌也声明下去：插件（agent-wire / voice-chat / lan-bridge）调本实例 API 时要带
+	// Authorization，否则鉴权改成 token 之后它们的回调一律 401。
+	if !strings.Contains(out, "http://127.0.0.1:4321") || !strings.Contains(out, "data-4321") || !strings.Contains(out, "tok-4321") {
 		t.Errorf("工具子进程没收到身份声明：%q", out)
 	}
 	// 本进程环境不该被污染（否则会被 exec 出去的东西继承成假声明）

@@ -39,6 +39,15 @@
       for (var k = 0; k < attrs.length; k++) {
         var name = attrs[k].name.toLowerCase();
         if (name.indexOf("on") === 0 || name === "style") { el.removeAttribute(attrs[k].name); continue; }
+        if (name === "srcset") { // 候选列表逐个判协议（srcset 不跑脚本，但 //evil.com 会外联）
+          var cs = String(attrs[k].value).split(","), bad = false;
+          for (var c = 0; c < cs.length; c++) {
+            var u = cs[c].trim().split(/\s+/)[0];
+            if (u && !safeUrl(u, "src")) { bad = true; break; }
+          }
+          if (bad) el.removeAttribute(attrs[k].name);
+          continue;
+        }
         if (URL_ATTRS[name] && !safeUrl(attrs[k].value, name)) el.removeAttribute(attrs[k].name);
       }
     }

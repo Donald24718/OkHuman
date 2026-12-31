@@ -28,7 +28,7 @@ func TestPartialKeptOnStreamError(t *testing.T) {
 		MaxTokens: 1000000, KeepRecentChars: 60000, HardTruncChars: 50000,
 		StreamIdleMS: 30000, CharsPerToken: 2,
 	}, "系统提示", dir)
-	a := New(cutStream{}, "系统提示", cm)
+	a := New(cutStream{}, cm)
 	opt := testRunOpt()
 	opt.DataDir = dir
 	var streamed string

@@ -1,0 +1,7 @@
+{
+ "name": "wechat-moments",
+ "summary": "微信朋友圈（桌面微信 Linux 版）发视频与评论，只走 computer use（xusectl），不走 browser/CDP。功能层：`env.md`（入口在左栏、独立窗与托盘的唤回、重启 AppImage 不掉登录态、Qt 文件选择器与剪贴板输入）、`limits.md`（30 秒上限、首帧即缩略图、发表框每轮漂移用像素扫描定位、成功判据是详情页）、`comment.md`（「…」按钮点簇检测、绿框输入与绿发送检测、发出判据）、`cut-to-30s.md`（按字幕时间码切段、xfade 拼接、asr 转写核对）。本机绑定（AppImage 位置、屏幕几何、托盘/任务栏/选择器坐标、自己备注名、实测样本）只在同目录 `host.md`，不进 git。",
+ "created": "2026-10-27",
+ "updated_at": "2026-12-26",
+ "keywords": "朋友圈 微信 发朋友圈 评论 回评论 点赞 30秒 首帧 桌面微信 朋友圈视频 朋友圈窗口 xusectl wmctrl xdotool 剪贴板 托盘 EWMH 登录态 host.md 能力与机器解耦"
+}

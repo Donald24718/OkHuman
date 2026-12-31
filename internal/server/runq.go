@@ -3,10 +3,7 @@ package server
 import (
 	"context"
 	"fmt"
-	"okhuman/internal/textutil"
-	"os"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"okhuman/internal/agent"
@@ -58,6 +55,8 @@ func broadcastEvent(state *AppState, e types.AgentEvent) {
 	state.Evt.add(payload, strOf(e["type"]))
 }
 
+// heartbeatDue 触发判定（纯函数，可测）：开关关或正在 run → 不触发；
+// 距上次 run 结束 ≥ interval → 触发。interval <=0 退回默认值。
 func heartbeatDue(nowMs, lastRunEndMs int64, cfg config.HeartbeatCfg, running bool) bool {
 	if !cfg.Enabled || running {
 		return false
@@ -69,6 +68,7 @@ func heartbeatDue(nowMs, lastRunEndMs int64, cfg config.HeartbeatCfg, running bo
 	return nowMs-lastRunEndMs >= int64(mins)*60000
 }
 
+// runOpt 本实例的 run 选项（用户消息 / 插件经 POST /enqueue 投递共用；每轮现取最新配置）
 func runOpt(a *AgentState, state *AppState) agent.RunOptions {
 	cfg := a.Cfg()
 	return agent.RunOptions{
@@ -129,41 +129,42 @@ func heartbeatStatus(cfg config.HeartbeatCfg, lastRunEndMs int64, running bool) 
 // → 把心跳提示词经 enqueueAndWake 入队并唤醒 drain——与后台完成通知、/enqueue
 // 完全同一条路径（串行锁 / 事件广播 / 落盘 / 压缩全部复用，不另起 run 通道）。
 //
-// 触发即把 LastRunEnd 归零：同一空闲期不会反复入队；随后本轮 run 结束时
-// runDrain 还会再归零一次。配置每 tick 现取（COW）→ WebUI 改开关/间隔/提示词
+// 触发即把 LastRunEnd 置为当前时刻：同一空闲期不会反复入队；随后本轮 run 结束时
+// runDrain 再刷新为结束时刻。配置每 tick 现取（COW）→ WebUI 改开关/间隔/提示词
 // 无需重启进程。返回 stop 停表（进程常驻，一般不调用）。
 func StartHeartbeat(state *AppState, a *AgentState) func() {
 	return startHeartbeat(state, a, heartbeatTickMS)
 }
 
-// assembleBatch 把 drain 一批内积攒的全部消息组装成发给 LLM 的用户消息
-// （2026-09-14 从 runDrain 提出，便于单测）：1 条 = 该条本身（kind=user，
-// 不加前缀）；>1 条 = 合并成一条【第 1 条】…【第 2 条】…（kind=merged，
-// label "N 条合并 / M 字符"）。这是「无车」新轮路径的组装；「有车」轮内
-// 搭车走 agent 的 TakePendingUsers，每条独立成 user 消息，不经过本函数。
-func assembleBatch(msgs []types.QueuedMessage) (message, kind string, label *string, messages int) {
-	if len(msgs) == 1 {
-		return msgs[0].Text, "user", nil, 0
+// startDrain 启动（或取现有）drain：「查 ActiveDrain + 置位 + 起 goroutine」
+// 在 state.mu 内原子完成。enqueueAndWake 入队后调用它；runDrain 的错误恢复路径
+// 也直接调它（不追加新消息）——否则一条消息失败，其余的就会一直等到下一次
+// /enqueue / 心跳 / 后台 settle 才被取走（心跳出厂关 → 可能没人取）。
+func startDrain(state *AppState, a *AgentState, onEvent func(types.AgentEvent)) *drainHandle {
+	state.mu.Lock()
+	if state.ActiveDrain != nil {
+		h := state.ActiveDrain
+		state.mu.Unlock()
+		return h
 	}
-	parts := make([]string, len(msgs))
-	for i, m := range msgs {
-		parts[i] = fmt.Sprintf("【第 %d 条】%s", i+1, m.Text)
-	}
-	msg := strings.Join(parts, "\n")
-	// 数的是**真正发给 agent 的那条拼接串**（含【第 i 条】前缀与分隔）；
-	// 早先只把各条原文相加，标签里的 M 偏小（2026-11-12 小邻指出）。
-	l := fmt.Sprintf("%d 条合并 / %d 字符", len(msgs), textutil.UTF16Len(msg))
-	return msg, "merged", &l, len(msgs)
+	h := &drainHandle{done: make(chan struct{})}
+	state.ActiveDrain = h
+	state.mu.Unlock()
+	go func() {
+		defer close(h.done)
+		// run panic 隔离：运行前恢复当前消息，运行后不重放；ActiveDrain 总会摘除。
+		_, _, err := runDrain(state, a, h, onEvent)
+		if err != nil {
+			// 错误广播只在此处发生一次（drain 层，2026-08-31 修）：多个入口
+			// 共享同一 drain，若各自广播 → 错误卡重复出现。
+			broadcastEvent(state, types.AgentEvent{"type": "error", "message": "队列处理失败：" + err.Error()})
+		}
+	}()
+	return h
 }
 
-// enqueueAndWake 唯一入队入口（2026-09-14）：在 state.mu 内原子完成
-// "取队列位置 + 入队 + 取/起活动 drain"——入队与 drain 的终止判定同一把锁，
-// 不存在"drain 正要退出时入队落空、消息挂起"的竞态（旧 startDrain 两把锁
-// 判定之间的窗口，2026-09-14 修）。两个调用方：/enqueue 与后台 settle
-// 与后台 settle 通知（同一逻辑）。返回 handle（可等 done 读 res）+ 入队前
-// 队列已有条数。
-// kind 决定这条消息在轮内搭车时怎么被标记（types.QueueKindUser /
-// QueueKindBGNotice，2026-10-25）——不再由正文前缀反推。
+// enqueueAndWake 入队，再唤醒（或取现有）drain。
+// kind 决定入会话角色；空 kind 按普通用户消息处理。
 func enqueueAndWake(state *AppState, a *AgentState, msg string, kind string, onEvent func(types.AgentEvent)) (*drainHandle, int) {
 	if kind == "" {
 		kind = types.QueueKindUser
@@ -171,43 +172,8 @@ func enqueueAndWake(state *AppState, a *AgentState, msg string, kind string, onE
 	state.mu.Lock()
 	queuedBefore := len(state.MessageQueue)
 	state.MessageQueue = append(state.MessageQueue, types.QueuedMessage{Text: msg, Kind: kind})
-	if state.ActiveDrain != nil {
-		h := state.ActiveDrain
-		state.mu.Unlock()
-		return h, queuedBefore
-	}
-	h := &drainHandle{done: make(chan struct{})}
-	state.ActiveDrain = h
 	state.mu.Unlock()
-	go func() {
-		defer close(h.done)
-		// run 内部 panic 隔离（2026-09-14 审计修：旧实现 panic 直接崩掉整个
-		// HTTP 进程；现在转成错误结果——消息队列保留、下次入口重试，ActiveDrain
-		// 同步摘除避免后续入队挂在死 handle 上）
-		_, _, err := func() (string, int64, error) {
-			var r2 string
-			var m2 int64
-			var innerErr error
-			defer func() {
-				if r := recover(); r != nil {
-					state.mu.Lock()
-					if state.ActiveDrain == h {
-						state.ActiveDrain = nil
-					}
-					state.mu.Unlock()
-					innerErr = fmt.Errorf("run panic（已隔离，消息队列保留待重试）：%v", r)
-				}
-			}()
-			r2, m2, innerErr = runDrain(state, a, h, onEvent)
-			return r2, m2, innerErr
-		}()
-		if err != nil {
-			// 错误广播只在此处发生一次（drain 层，2026-08-31 修）：多个入口
-			// 共享同一 drain，若各自广播 → 错误卡重复出现。
-			broadcastEvent(state, types.AgentEvent{"type": "error", "message": "队列处理失败：" + err.Error()})
-		}
-	}()
-	return h, queuedBefore
+	return startDrain(state, a, onEvent), queuedBefore
 }
 
 // injectDir 附件侧车目录（<data.dir>/inject）。此前七处各自拼一遍这个布局，
@@ -224,10 +190,10 @@ func (ap *App) injectDirOf() string {
 // logRunEvent run 事件里的 doom/bg 记录（所有入口统一）
 func logRunEvent(a *AgentState, e types.AgentEvent) {
 	switch e["type"] {
-	case "doom_warn": // 死循环警告记 warn
-		a.logMu.Lock()
-		a.DoomLog = append(a.DoomLog, DoomLogEntry{At: time.Now().UnixMilli(), Kind: "warn", Detail: strOf(e["detail"])})
-		a.logMu.Unlock()
+	// doom_warn 事件已随容器化废弃（警告正文在 system_notice 的 tool 侧，聊天里看得见）。
+	// 强停仍记日志：会话里虽然也有那对容器，但这条事件带**被停的工具名与时刻**，
+	// /status 的 DoomLog 要的是本会话内可统计、且不依赖前端渲染（/reset 会清 DoomLog，
+	// 所以它不是跨会话的历史）。warn 不改变本轮状态、正文又已在会话侧，故只留会话那一份（小邻）。
 	case "doom_stop":
 		a.logMu.Lock()
 		a.DoomLog = append(a.DoomLog, DoomLogEntry{At: time.Now().UnixMilli(), Kind: "stop", Detail: strOf(e["detail"])})
@@ -248,11 +214,7 @@ func makeOnEvent(state *AppState, a *AgentState) func(types.AgentEvent) {
 	}
 }
 
-// copyQueue 复制一份队列快照（读侧不持锁时用；MessageQueue 会被整体替换，
-// 但复制能避免与后续 append 共享底层数组）。此前它叫 queuedItems 并被描述成
-// "结构化投影（text + kind）"——那层投影早已不存在，函数只是恒等拷贝。系统通知 /
-// 用户"气泡，不必再在前端硬编码前缀去猜。旧的 queued 字段照旧输出
-// （queuedTexts），外部消费者协议不变——新增字段向后兼容。
+// copyQueue 复制队列快照，避免与后续 append 共享底层数组。
 func copyQueue(qs []types.QueuedMessage) []types.QueuedMessage {
 	if len(qs) == 0 {
 		return nil
@@ -275,68 +237,88 @@ func queuedTexts(qs []types.QueuedMessage) []string {
 	return out
 }
 
-// runBatch drain 的一批：把队列消息合并成一条发给 agent（lock.Run 串行）。
-// kind/label/messages 只用于事件广播标记（run_start 帧），不影响注入内容。
-func runBatch(a *AgentState, opt agent.RunOptions, message, kind string, label *string, messages int, onEvent func(types.AgentEvent)) (string, error) {
+// runBatch 在运行锁内执行一条队列消息。
+func runBatch(a *AgentState, opt agent.RunOptions, m types.QueuedMessage, onEvent func(types.AgentEvent)) (string, error) {
 	opt.OnEvent = onEvent
-	if kind != "" {
-		opt.Kind = kind
-		opt.Label = label
-		if messages > 0 {
-			opt.Messages = messages
-		}
-	}
-	return a.Agent().Run(context.Background(), message, opt)
+	opt.Kind = m.Kind
+	return a.Agent().Run(context.Background(), m.Text, opt)
 }
 
-// runDrain 排空消息队列（2026-08-31 厄运定；2026-09-14 竞态修）：
-// 每次迭代在 state.mu 内把"队列里积攒的全部消息"splice 出来合并成一条发给
-// agent（>1 条 = merged），发完再取下一批（运行中新入队的，含后台 settle
-// 通知）。队列空 = 本 drain 完成（同一把锁内判空 + 摘除 ActiveDrain，与
-// enqueueAndWake 互斥 → 无竞态窗口）。
-// run 抛错时停止排空（队列保留，下次入口继续）。
-func runDrain(state *AppState, a *AgentState, h *drainHandle, onEvent func(types.AgentEvent)) (string, int64, error) {
+// runDrain 逐条排空队列；运行前 panic 恢复当前消息，运行后错误不重放。
+func runDrain(state *AppState, a *AgentState, h *drainHandle, onEvent func(types.AgentEvent)) (reply string, elapsed int64, err error) {
 	started := time.Now()
-	var reply string
-	for {
-		var msgs []types.QueuedMessage
-		var batchErr error
-		// splice + 发送在 RunLock 内原子完成（2026-09-14 审计 H1 修）：/reset 也持同一
-		// 锁清队列+重建 → 两者互斥——要么整批在 reset 前跑完（旧会话），要么 reset
-		// 已清空队列、本 drain 见空即退，不存在"splice 出的旧消息跑上新会话"的窗口。
-		// 锁序 RunLock→state.mu 与 enqueueAndWake（仅 state.mu）无环。
-		a.Lock.Run(func() error {
-			state.mu.Lock()
-			msgs = state.MessageQueue
-			state.MessageQueue = nil
-			if len(msgs) == 0 && state.ActiveDrain == h {
-				state.ActiveDrain = nil // 与 enqueueAndWake 同一把锁内摘除 → 无竞态窗口
-			}
-			state.mu.Unlock()
-			if len(msgs) == 0 {
-				return nil // 防御：空队列不发 LLM 调用
-			}
-			message, kind, label, messages := assembleBatch(msgs)
-			r, err := runBatch(a, runOpt(a, state), message, kind, label, messages, onEvent)
-			if err == nil {
-				reply = r
-			}
-			batchErr = err
-			return err
-		})
-		// 心跳计时（2026-10-17）：一批 run 结束（无论成功/出错）即归零空闲计时——
-		// 用户口径"只有 run 结束才重置"。放在 Lock.Run 之后：此刻本轮真的结束了。
-		state.LastRunEnd.Store(time.Now().UnixMilli())
-		if len(msgs) == 0 {
-			break // 空队列（ActiveDrain 已在锁内摘除）→ 本 drain 完成
-		}
-		if batchErr != nil {
+	msgRestored := false
+	defer func() {
+		if r := recover(); r != nil {
 			state.mu.Lock()
 			if state.ActiveDrain == h {
 				state.ActiveDrain = nil
 			}
+			rest := len(state.MessageQueue) > 0
 			state.mu.Unlock()
-			return reply, time.Since(started).Milliseconds(), batchErr
+			// 运行前 panic 把原消息恢复回了队列头：再唤醒会在同一条上死转
+			//（确定性 panic 重试也修不好），留给下一个外部入口；已消费则剩余消息仍需有人取。
+			if rest && !msgRestored {
+				startDrain(state, a, onEvent)
+			}
+			err = fmt.Errorf("run panic（已隔离）：%v", r)
+		}
+	}()
+	for {
+		var m types.QueuedMessage
+		var hasMsg bool
+		var runErr error
+		runStarted := false
+		a.Lock.Run(func() error {
+			defer func() {
+				if r := recover(); r != nil {
+					state.mu.Lock()
+					if hasMsg && !runStarted {
+						state.MessageQueue = append([]types.QueuedMessage{m}, state.MessageQueue...)
+						msgRestored = true
+					}
+					state.mu.Unlock()
+					panic(r)
+				}
+			}()
+			state.mu.Lock()
+			if len(state.MessageQueue) == 0 {
+				if state.ActiveDrain == h {
+					state.ActiveDrain = nil
+				}
+				state.mu.Unlock()
+				return nil
+			}
+			m = state.MessageQueue[0]
+			state.MessageQueue = state.MessageQueue[1:]
+			hasMsg = true
+			state.mu.Unlock()
+			opt := runOpt(a, state)
+			runStarted = true
+			r, err := runBatch(a, opt, m, onEvent)
+			if err == nil {
+				reply = r
+			}
+			runErr = err
+			return err
+		})
+		state.LastRunEnd.Store(time.Now().UnixMilli())
+		if !hasMsg {
+			break
+		}
+		if runErr != nil {
+			state.mu.Lock()
+			if state.ActiveDrain == h {
+				state.ActiveDrain = nil
+			}
+			rest := len(state.MessageQueue) > 0
+			state.mu.Unlock()
+			// 失败的消息已消费（不重放），但剩下的不该等下一个入口：
+			// 再醒一个 drain（若别处刚醒了一个，startDrain 返回现有的）。
+			if rest {
+				startDrain(state, a, onEvent)
+			}
+			return reply, time.Since(started).Milliseconds(), runErr
 		}
 	}
 	return reply, time.Since(started).Milliseconds(), nil
@@ -363,11 +345,10 @@ func startHeartbeat(state *AppState, a *AgentState, tickMS int) func() {
 				continue
 			}
 			state.LastRunEnd.Store(now)
-			fmt.Fprintf(os.Stderr, "[heartbeat] 空闲 %d 分钟无 run → 主动开启一轮（阈值 %d 分钟）\n",
-				(now-last)/60000, hb.IntervalMinOrDefault())
-			// 心跳走 user：它只在空闲时起新轮（heartbeatDue 见 running 直接
-			// 不触发），不会搭车 → 行为与改动前逐字一致。
-			enqueueAndWake(state, a, hb.Prompt, types.QueueKindUser, makeOnEvent(state, a))
+			state.logf("[heartbeat] 空闲 %d 分钟无 run → 主动开启一轮（阈值 %d 分钟）",
+				(now-last)/60000, hb.IntervalMinOrDefault()) // 走 logf：只进 stderr 的话，"为什么突然自己动起来"在 okhuman.log 里查不到（二轮 B3）
+			// 心跳是 assistant 来源，只在空闲时起新轮。
+			enqueueAndWake(state, a, hb.Prompt, types.QueueKindHeartbeat, makeOnEvent(state, a))
 		}
 	}()
 	return t.Stop

@@ -1,0 +1,4 @@
+{
+  "state_dir": "data/browser",
+  "chrome_path": "<本机 chromium 或 Chrome 可执行文件的绝对路径>"
+}

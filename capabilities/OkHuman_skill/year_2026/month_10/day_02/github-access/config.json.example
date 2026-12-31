@@ -1,0 +1,8 @@
+{
+  "jump_host_alias": "起 SOCKS 隧道要用的 ssh 别名（本机 ~/.ssh/config 里定义）",
+  "socks_port": 1080,
+  "git_alias_via_proxy": "走隧道做 git 操作用的 ssh 别名",
+  "probe_direct": "测直连用的 URL，如 https://api.github.com",
+  "probe_via_proxy": "经隧道复核用的 URL，如 https://github.com",
+  "log_file": "隧道进程的日志落点（各台自己选，别放会被同步的目录）"
+}

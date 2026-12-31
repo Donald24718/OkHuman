@@ -1,0 +1,1 @@
+{"name": "github-access", "summary": "GitHub 访问与 push：先测直连、不通再走跳板机 SOCKS 隧道。子文档：reachability（可达性判据）、push（每次操作走法）、setup（别名/密钥/加公钥）、web-pr（无 token 时网页发 PR 评论与关闭）、pitfalls（症状骗人的坑）；scripts/start-tunnel.sh 幂等起隧道，机器值取 config.json。别名、跳板机地址、账号、可达性现取表在 host.md（不进 git）。", "keywords": "github 推送 push pull 直连 网络 隧道 跳板 socks proxy 别名 ssh 密钥 key 仓库 克隆 clone issue PR 评论 关闭"}

@@ -12,17 +12,15 @@ package background
 //       1) 有车（本轮在跑）：轮内搭车——工具循环中每次 LLM 调用之前被
 //          takePendingUsers 取走，与当批工具结果同车注入，纯追加：不加
 //          LLM 调用、不加 KV 缓存代价（已缓存前缀不变）；
-//       2) 没车（本轮已结束 / 尚未开始）：本轮完全结束后 drain 把队列拼成
-//          新消息发新轮（RunLock 排队串行——新轮一定在当前 run 释放锁之后
-//          才开始，llama.cpp 同一时刻对同一 agent 只有一个请求）；agent
-//          完全空闲时入队即起新轮（与用户消息语义一致）。
+//       2) 没车：drain 逐条发新轮，role 由 QueueKind 映射。
 //   - 任务表保留已 settle 任务直到 /reset（/backgrounds 可见性）；入库
 //     Result 截到 256KB 封顶，防长会话堆大结果。
-//   RunLock 的 running/waitIdle 保留（运行串行 + 事件广播判 running 用）。
+//   RunLock 的 running 保留（运行串行 + 事件广播判 running 用）。等空闲那套机制已删：
+//   真做优雅退出时，drain 要与它第一个消费者（带时限的 SIGTERM 接线）进同一个 diff（小和）。
 
 import (
+	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -30,61 +28,57 @@ import (
 )
 
 // RunLock 运行锁：串行执行 run（同 agent 内互斥，避免并发写上下文）
+// RunLock 串行化 agent 轮。语义备注：不是 FIFO——新来者在 mu 内看到
+// running==false 就直接拿走，已 park 的等待者醒来还要再判；某个等待者要饿死
+// 需要源源不断的新来者，实际不可达（2026-12-30 交叉复核）。
 type RunLock struct {
-	ch          chan struct{} // 容量 1 的令牌
-	running     atomic.Bool
-	mu          sync.Mutex
-	idleWaiters []func()
+	mu      sync.Mutex
+	running bool
+	wait    chan struct{} // 容量 1 的令牌：持锁者释放后交给下一个等待者
 }
 
 // NewRunLock 新建运行锁
 func NewRunLock() *RunLock {
-	return &RunLock{ch: make(chan struct{}, 1)}
+	return &RunLock{wait: make(chan struct{}, 1)}
 }
 
-// Running 是否有 run 在执行
-func (l *RunLock) Running() bool { return l.running.Load() }
+// Running 是否有 run 在执行。与取/还锁同一把锁：不存在「令牌已到手、标志未置位」
+// 的观察窗（2026-12-30 审计：旧实现在两动作之间，Running() 会读成 false，
+// /status 与 drain 的「有车/没车」判定可能误判）。
+func (l *RunLock) Running() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.running
+}
 
 // Run 排队执行 fn；返回 fn 的结果/错误，排队本身永不丢（上一个 run 即使失败也继续）。
 //
-// 释放动作全部在 defer 内（2026-10-18 健壮性修）：旧实现把"running=false + 唤醒
-// idleWaiters + 归还令牌"写在 fn() 之后，fn panic 时整段被跳过 → 令牌永久占住、
-// running 恒 true，此后所有 run（/enqueue /reset /compress / 心跳 / 后台通知）
-// 永久阻塞，实例只能重启（实测：panic 穿过 Run 后 Running() 仍为 true，第二次 Run
-// 永久阻塞）。server 层的 recover 只把 panic 转成一条错误消息，救不了这把锁。
-// 这里不 recover——保持"panic 由上层统一隔离并报错"的既有语义，只保证锁一定归还。
+// 置位与取锁在同一把锁内原子完成；释放动作全部在 defer 内（2026-10-18 健壮性修：
+// 旧实现把「running=false + 归还令牌」写在 fn() 之后，fn panic 时整段被跳过 →
+// 令牌永久占住、running 恒 true，此后所有 run 永久阻塞，实例只能重启）。
+// fn 执行期间**不持有** l.mu：fn 内部会拿 state.mu（takePendingUsers），而
+// /queue handler 是 state.mu→l.mu 的锁序，两边交错就死锁。
+// 这里不 recover——保持「panic 由上层统一隔离并报错」的既有语义，只保证锁一定归还。
 func (l *RunLock) Run(fn func() error) error {
-	l.ch <- struct{}{}
-	l.running.Store(true)
-	defer func() {
-		l.running.Store(false)
-		// 队列清空 → 通知所有 waitIdle（在 running=false 之后唤醒，
-		// 唤醒方看到的 running 已是最新值）
+	for {
 		l.mu.Lock()
-		waiters := l.idleWaiters
-		l.idleWaiters = nil
-		l.mu.Unlock()
-		for _, w := range waiters {
-			w()
+		if !l.running {
+			l.running = true
+			l.mu.Unlock()
+			break
 		}
-		<-l.ch
+		l.mu.Unlock()
+		<-l.wait // 令牌只由释放者发出（且带缓冲），不会丢唤醒
+	}
+	defer func() {
+		l.mu.Lock()
+		l.running = false
+		if len(l.wait) == 0 {
+			l.wait <- struct{}{}
+		}
+		l.mu.Unlock()
 	}()
 	return fn()
-}
-
-// WaitIdle 等队列完全空闲（当前 run + 排队 run 都结束）；已空闲则立即返回。
-// 空闲判定与登记 waiter 在同一把锁内完成（2026-09-14 审计修：旧实现在锁外先查
-// running，"查完即变空闲"的窗口里登记的 waiter 永远等不到唤醒）
-func (l *RunLock) WaitIdle() {
-	l.mu.Lock()
-	if !l.running.Load() {
-		l.mu.Unlock()
-		return
-	}
-	done := make(chan struct{})
-	l.idleWaiters = append(l.idleWaiters, func() { close(done) })
-	l.mu.Unlock()
-	<-done
 }
 
 // BackgroundOrchestrator 后台任务编排：注册任务 + settle 检测 + 通知入队。
@@ -104,9 +98,7 @@ func NewOrchestrator() *BackgroundOrchestrator {
 // 完整结果（由 server 格式化），表里只留截断副本供 /backgrounds 查看。
 const maxStoredResultBytes = 256 * 1024
 
-// OnBackgroundStart 由 Agent 的工具循环调用：注册任务 + 挂 settle 检测
-// （Promise 通道收到 types.ToolOutcome → 标记 settled/ok/durationMs → 调
-// a.OnSettled 把通知入消息队列 → 标记 Notified）
+// OnBackgroundStart 注册任务并挂 settle 检测；结果到达后调 a.OnSettled 通知入队。
 func (o *BackgroundOrchestrator) OnBackgroundStart(a types.BackgroundStartArgs) {
 	t := &types.PendingBackgroundTask{
 		CallID:     a.CallID,
@@ -135,7 +127,6 @@ func (o *BackgroundOrchestrator) OnBackgroundStart(a types.BackgroundStartArgs) 
 			cur.OK = outcome.OK
 			cur.Result = outcome.Text
 			cur.DurationMs = now - a.StartedAt
-			cur.SettledAt = now
 		}
 		o.mu.Unlock()
 		if !exists {
@@ -147,7 +138,6 @@ func (o *BackgroundOrchestrator) OnBackgroundStart(a types.BackgroundStartArgs) 
 			a.OnSettled(cur)
 		}
 		o.mu.Lock()
-		cur.Notified = true
 		if len(cur.Result) > maxStoredResultBytes {
 			cur.Result = capBytes(cur.Result, maxStoredResultBytes) + "\n[已截断]"
 		}
@@ -155,16 +145,15 @@ func (o *BackgroundOrchestrator) OnBackgroundStart(a types.BackgroundStartArgs) 
 	}()
 }
 
-// capBytes 把 s 截到前 n 字节，回退到完整 UTF-8 字符边界
+// capBytes 截到 n 字节并保证合法 UTF-8；非法字节直接删除，别退回逐字节剥（O(n²)）。
 func capBytes(s string, n int) string {
-	if len(s) <= n {
+	if len(s) > n {
+		s = s[:n]
+	}
+	if utf8.ValidString(s) {
 		return s
 	}
-	cut := s[:n]
-	for len(cut) > 0 && !utf8.RuneStart(cut[len(cut)-1]) {
-		cut = cut[:len(cut)-1]
-	}
-	return cut
+	return strings.ToValidUTF8(s, "")
 }
 
 // Snapshot 全部任务（含未完成）—— /backgrounds 端点用

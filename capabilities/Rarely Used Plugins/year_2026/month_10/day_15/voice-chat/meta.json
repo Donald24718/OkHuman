@@ -1,0 +1,7 @@
+{
+  "name": "voice-chat",
+  "summary": "语音对话整套链路的编排层（麦克风/VAD/声纹门控/唤醒词路由/播报队列/WebUI）；ASR 与 TTS 是同级插件（条目 asr、tts）。母文档只做路由：`deps.md` 依赖与目录与解耦自检、`pipeline.md` 链路与按条排队+句子级流式播报、`tts-and-tse.md` 本地 TTS 与已删除的说话人提取、`webui.md` 架构控制台、`run.md` 起停配置、`trouble.md` 排障。只要文字→声音请用 tts。",
+    "note": "agent 自写简介，scout 扫描时优先于 README 首段",
+  "keywords": "语音对话 声纹 唤醒 说话 听到 对话 整套语音",
+  "updated_at": "2026-12-26"
+}

@@ -71,10 +71,10 @@ func TestLLM4xxPropagates(t *testing.T) {
 		StreamIdleMS: 30000, CharsPerToken: 2,
 	}, "系统提示", t.TempDir())
 	cm.AddMessage(&types.RawEntry{Role: "user", Content: []types.ContentPart{
-		types.TextPart("[okattach] 附件 inj-1"),
+		types.TextPart("[attachment] 附件 inj-1"),
 		types.RefPart("inj-1"),
 	}})
-	a := New(&failOnceClient{inner: inner, fails: 1}, "系统提示", cm)
+	a := New(&failOnceClient{inner: inner, fails: 1}, cm)
 
 	_, err := a.Run(context.Background(), "你好", testRunOpt())
 	if err == nil {

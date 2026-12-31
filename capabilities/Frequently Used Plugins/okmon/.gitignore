@@ -1,0 +1,5 @@
+# 编译产物（go build -o okmon . 可再生）
+/okmon
+# 主程序 comm 也叫 okhuman，若在本目录编过也不误入库
+/okhuman
+# config.json、*.log、*.bak*、data/ 由中央 .gitignore 覆盖

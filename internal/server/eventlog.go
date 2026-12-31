@@ -10,7 +10,7 @@ import (
 // 旧模型：run 的 emit 直接逐个写 SSE 订阅者的 socket。慢客户端（标签页被挂起、
 // 网络断、代理缓冲）会让 **run 自己的 goroutine** 卡在 socket 写上——期间读不到
 // LLM 的新字节 → 空闲计时器误判"模型没响应" → 本轮被判超时失败；压缩更糟：
-// 空闲超时重试 3 次全被同一个卡住的客户端掐住，第 3 次触发硬截断兜底，最老一批
+// 累计 5 次空闲重试全被同一个卡住的客户端掐住，第 5 次触发硬截断兜底，最老一批
 // 上下文没有 summary 就被丢掉。即"一个挂住的浏览器标签页能让我丢记忆"。
 //
 // 新模型（主人定：发车机制 + 前端自己取，不踢人）：
@@ -153,14 +153,6 @@ func (el *eventLog) firstSeqLocked() int {
 		return el.nextSeq
 	}
 	return el.batches[0].Seq
-}
-
-// latestSeq 当前最新已发车批次号
-func (el *eventLog) latestSeq() int {
-	el.mu.Lock()
-	defer el.mu.Unlock()
-	el.flushLocked()
-	return el.nextSeq - 1
 }
 
 // joinFrames 把缓冲里的一批帧拼成一次 socket 写入（/events 协议不变）

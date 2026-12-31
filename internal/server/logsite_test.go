@@ -25,6 +25,7 @@ func hasLine(lines []string, sub string) bool {
 // stdout 不进 okhuman.log —— 事后查不到"剥过附件""重置前存过全文"这些动作。
 func TestKeyOpsWriteToLog(t *testing.T) {
 	cfg := config.Default()
+	cfg.Server.AuthToken = testToken
 	dir := t.TempDir()
 	cfg.Data.Dir = dir
 	a := CreateAgentState(cfg, llm.NewFakeLLM(nil), "sys", []PromptFileInfo{}, true, "")

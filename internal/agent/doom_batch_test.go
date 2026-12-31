@@ -1,9 +1,3 @@
-// 死循环强停/警告的批次形状（2026-11-13 四方审计）。两条都是"一次响应里并行多个
-// 工具调用"时才暴露：
-//
-//	强停只补被触发的那条 → 同批后面的调用没有 tool 消息，残缺轮永久跟着会话；
-//	警告文案取 lastCalls 末位 → 混合批里会叫错工具名。
-//
 // 注意：lastCalls/warned 每轮开始会被重置（agent.go runUserMessage），所以重复必须在
 // run 内用多步响应构造，预置字段不起作用。
 package agent
@@ -42,7 +36,7 @@ func newScriptAgent(t *testing.T, c llm.LlmClient) *Agent {
 		MaxTokens: 1000000, KeepRecentChars: 60000, HardTruncChars: 50000,
 		StreamIdleMS: 30000, CharsPerToken: 2, KeepSummaries: 5, SummaryMaxChars: 30000,
 	}, "系统提示", t.TempDir())
-	return New(c, "系统提示", cm)
+	return New(c, cm)
 }
 
 func bashCall(id, cmd string) types.ToolCall {
@@ -66,14 +60,25 @@ func sessionToolReplies(a *Agent) map[string]string {
 	return out
 }
 
+// sessionWarnings 取系统写进容器里的话（doom_warn / doom_stop）：容器是一对
+// assistant{tool_calls: system_notice} + tool{正文}，正文只在 tool 那侧。
 func sessionWarnings(a *Agent) []string {
 	var out []string
-	for _, m := range a.cm.Session().Messages {
-		if m.Role != "user" {
+	msgs := a.cm.Session().Messages
+	notice := map[string]bool{}
+	for _, m := range msgs {
+		for _, tc := range m.ToolCalls {
+			if tc.Function.Name == types.SystemNoticeTool {
+				notice[tc.ID] = true
+			}
+		}
+	}
+	for _, m := range msgs {
+		if m.Role != "tool" || m.ToolCallID == nil || !notice[*m.ToolCallID] {
 			continue
 		}
-		txt, _ := m.Content.(string)
-		if strings.Contains(txt, "系统警告") {
+		txt := types.AsString(m.Content)
+		if strings.Contains(txt, "系统警告") || strings.Contains(txt, "强制停止") {
 			out = append(out, txt)
 		}
 	}
@@ -86,8 +91,8 @@ func TestDoomStopClosesRemainingToolCalls(t *testing.T) {
 	c := &scriptClient{
 		batches: [][]types.ToolCall{
 			{bashCall("c1", "echo A")},
-			{bashCall("c2", "echo A")},                           // 连续 2 次相同 → 警告（DoomWarnAfter=2）
-			{bashCall("c3", "echo A"), bashCall("c4", "echo B")}, // 已警告 → c3 强停，c4 一并跳过
+			{bashCall("c2", "echo A")}, // 连续 2 次相同 → 警告（DoomWarnAfter=2）
+			{bashCall("c3", "echo A"), {ID: "c4", Type: "function", Function: types.Function{Name: "state", Arguments: "{}"}}}, // 已警告 → c3 强停，c4（**另一个工具**）一并跳过
 		},
 		text: "收尾",
 	}
@@ -98,14 +103,18 @@ func TestDoomStopClosesRemainingToolCalls(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := sessionToolReplies(a)
+	if len(sessionWarnings(a)) == 0 {
+		t.Fatal("没有注入 assistant 系统消息")
+	}
 	for _, id := range []string{"c1", "c2", "c3", "c4"} {
 		if _, ok := got[id]; !ok {
 			t.Errorf("调用 %s 没有对应 tool 消息（会话里只有 %v）", id, keysOf(got))
 		}
 	}
-	// 排在后面的调用要说清"没执行"，不能沿用"重复完全相同调用"那句：它自己没重复过
+	// 排在后面的调用要说清"没执行"，并把责任指回前面那一个调用。c4 故意是**另一个工具**：
+	// 两条同名时看不见"同名"这个词的因果错误（小邻实测混合批里那句"同名"是假的）
 	s := got["c4"]
-	if !strings.Contains(s, "未执行") || !strings.Contains(s, "重复完全相同") {
+	if !strings.Contains(s, "未执行") || !strings.Contains(s, "前面那一个调用") {
 		t.Errorf("c4 应说清这个调用未执行，实际：%q", s)
 	}
 }

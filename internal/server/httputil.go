@@ -10,28 +10,7 @@ import (
 	"okhuman/internal/types"
 )
 
-// validateContentParts OpenAI parts 校验（非空数组；每 part 须为带非空 type 的 JSON 对象——
-// 透传管道，part 类型语义属于 LLM 端点，主程序不逐类型识别）
-func validateContentParts(v interface{}) []types.ContentPart {
-	arr, ok := v.([]interface{})
-	if !ok || len(arr) == 0 {
-		return nil
-	}
-	out := make([]types.ContentPart, 0, len(arr))
-	for _, p := range arr {
-		o, ok := p.(map[string]interface{})
-		if !ok {
-			return nil
-		}
-		part, err := types.FromPartMap(o)
-		if err != nil {
-			return nil
-		}
-		out = append(out, part)
-	}
-	return out
-}
-
+// safeName 提示词文件名合法性（防穿越）
 func safeName(name string) bool {
 	return safeNameRe.MatchString(name) && !strings.HasPrefix(name, ".") && !strings.Contains(name, "..")
 }
@@ -86,7 +65,3 @@ func writeJSON(w http.ResponseWriter, code int, v interface{}) {
 	w.WriteHeader(code)
 	_ = json.NewEncoder(w).Encode(v)
 }
-
-// maxBodyBytes 请求体上限（2026-09-14 审计修：旧实现无上限，恶意/失控客户端
-// 可灌 GB 级 JSON 撑爆内存；256MB 已远大于任何正常请求——/inject 的大图 base64
-// 也在其内）

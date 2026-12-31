@@ -1,0 +1,7 @@
+{
+ "name": "lan-ssh",
+ "summary": "跨机操控另一台机器（功能层）。`entry-check.md`：只用 ssh 别名、BatchMode 先复核、失败先怀疑没用别名。`remote-exec.md`：远端停进程必须按 PID 并复核、杀本地 ssh 不停远端、提权显式、setsid nohup sudo 会静默死、多行走脚本文件、空输出不等于成功、别拿产物字节判源码异同、中间产物带日期唯一名、判定只能在控制侧做。`network-peer.md`：改对端网络前先确认第二条控制通道；NetworkManager/桥的实测机理。`copy-redeploy.md`：不同源历史只按 diff 清单铺、每实例内容不铺、新增文件要 add、RUNPATH/模型只搬必需件、非 ASCII 用 tar-over-ssh。`remctl.md` + `remctl.sh`：矩阵/归属/杀/预检四个动词，机器名册来自 config.json。别名、地址、端口名册只在 host.md。",
+ "created": "2026-11-01",
+ "updated_at": "2026-12-26",
+ "keywords": "跨机 ssh 远程 另一台机器 局域网 免密 别名 密钥 BatchMode 连不上 被要密码 远端 进程 停不掉 pkill pgrep kill 提权 sudo 口令 静默 没执行 空输出 引号 多行命令 脚本文件 桥 bridge netplan NetworkManager nmcli 改网络 失联 第二条通道 复制 迁移 铺代码 不同源 不能 merge tar rsync 非 ASCII RUNPATH venv 重建 跨机状态 谁占端口 归属 单元 显存归属 预检"
+}

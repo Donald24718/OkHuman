@@ -10,7 +10,7 @@ import (
 // TestWriteToolLogAtomicNoResidue 工具全文落盘改原子写（C2）：不留 .tmp-*，
 // 文件内容完整（工具全文是给模型 cat 回去的，半截 = 数据丢失）。
 func TestWriteToolLogAtomicNoResidue(t *testing.T) {
-	a := New(nil, "sys", nil)
+	a := New(nil, nil)
 	opt := RunOptions{DataDir: t.TempDir()}
 	full := strings.Repeat("长输出内容", 4000)
 	path := a.writeToolLog(opt, full)

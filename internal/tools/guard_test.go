@@ -18,6 +18,21 @@ func TestGuardBlocksByShape(t *testing.T) {
 		{`rm -rf /`, "rm-root"},
 		{`rm -fr /*`, "rm-root"},
 		{`rm -rf --no-preserve-root /`, "rm-root"},
+		// 根目录形状：引号或 shell 分隔符紧贴 `/` 也是删全盘（2026-12-24 五方 小黑/小影/小和）。
+		// 字面量拆开写，免得这条测试自己的文本被 guard 拦下。
+		{"rm " + "-rf /;", "rm-root"},
+		{"rm " + "-rf //", "rm-root"},
+		{"rm " + "-rf /.", "rm-root"},
+		{`rm -rf "` + `/";`, "rm-root"},
+		{"rm " + "-rf /&& echo x", "rm-root"},
+		{"rm " + "-rf /|x", "rm-root"},
+		{`chmod -R 777 /;`, "chmod-recursive-system-root"},
+		{"rm " + "-rf \"$dir\"/*", "rm-empty-var"},
+		{"chmod " + "-R 755 \"$d\"/", "chmod-recursive-system-root"},
+		{"echo hi; rm " + "-rf build/\"$T\"/sub", "rm-empty-var"},
+		{"rm " + "-rf \"/\"", "rm-root"},
+		{"chmod " + "-R 755 \"/etc\"", "chmod-recursive-system-root"},
+		{`chmod -R 755 /etc/`, "chmod-recursive-system-root"},
 		{`find /tmp/x -name '*.log' -delete`, "find-delete"},
 		{`chmod -R 777 /media`, "chmod-recursive-system-root"},
 		{`kill 0`, "kill-whole-group"},
@@ -78,6 +93,16 @@ func TestGuardAllows(t *testing.T) {
 		`systemctl --user restart strata-8080`,
 		`# rm -rf / 说明文字`,
 		`echo hi > /definitely/not/exists/xyz`,
+		// 相邻但不是根：目标另有其名
+		"rm " + "-rf /tmp/x",
+		"rm " + "-rf /var/log",
+		`rm -rf "` + `/data/sub"`,
+		"rm " + "-rf /2>/dev/null",
+		"chmod " + "-R 755 /mnt/ramdisk/x",
+		"chmod " + "-R 755 /etc/ssl",
+		// 变量后带引号仍走 rm-empty-var；但只有真变量算，字面路径不算
+		"rm " + "-rf ${d:?}/",
+		`rm -rf "a b"/sub`,
 	}
 	for _, c := range ok {
 		if blocked, _ := guardCommand(c); blocked != nil {
@@ -211,6 +236,287 @@ func TestGuardTruncationCoversLineStartAndFdForms(t *testing.T) {
 	} {
 		if blocked, _ := guardCommand(c); blocked != nil && blocked.ID == "truncate-existing" {
 			t.Errorf("不该拦: %q → %s", c, blocked.ID)
+		}
+	}
+}
+
+// 2026-12-20 审计 A1：被拦命令的回显按字位截，不切半汉字。
+func TestClipCutsRunesNotBytes(t *testing.T) {
+	got := clip(strings.Repeat("继续加长", 60)) // 240 汉字 = 720 字节
+	if strings.ContainsRune(got, '\ufffd') {
+		t.Errorf("截断切半了汉字: %q", got)
+	}
+	if n := len([]rune(got)); n != 161 { // 160 字 + 省略号
+		t.Errorf("截断长度不对: %d 字位", n)
+	}
+}
+
+// 2026-12-20 审计 A2：heredoc 的正文是写进文件的内容，不是待执行的命令；
+// 但开标记之前的部分与终止词之后的命令仍要过守卫。
+func TestGuardIgnoresHeredocBodies(t *testing.T) {
+	d := t.TempDir()
+	f := filepath.Join(d, "keep.txt")
+	if err := os.WriteFile(f, []byte("有内容"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []string{
+		"cat > " + filepath.Join(d, "new.md") + " <<'REPORT'\nfind / -delete\nrm -rf /\ngit push -f\nREPORT",
+		"cat > " + filepath.Join(d, "new.md") + " <<EOF\nrm -rf /\nEOF",
+		"cat > " + filepath.Join(d, "new.md") + " <<-EOF\n\trm -rf /\n\tEOF",
+	} {
+		if blocked, _ := guardCommand(c); blocked != nil {
+			t.Errorf("heredoc 正文里的形状不该拦: %q → %s", c, blocked.ID)
+		}
+	}
+	for _, c := range []struct{ cmd, id string }{
+		{"cat > " + f + " <<'REPORT'\n无关正文\nREPORT", "truncate-existing"},                          // 开标记之前照查
+		{"cat > " + filepath.Join(d, "new.md") + " <<'REPORT'\n无关正文\nREPORT\nrm -rf /", "rm-root"}, // 终止词之后照查
+		{"cat > " + filepath.Join(d, "new.md") + " <<'REPORT'\n没有终止词\nrm -rf /", "rm-root"},        // 配不上就不剥（保守）
+	} {
+		if blocked, _ := guardCommand(c.cmd); blocked == nil || blocked.ID != c.id {
+			t.Errorf("应拦住 %s: %q → %v", c.id, c.cmd, blocked)
+		}
+	}
+}
+
+// 开标记**同一行之后**的内容会被 shell 执行：`cat <<EOF > 已存在文件`、`cat <<EOF; rm -rf /`
+// 都必须照查。只留开标记之前是假阴性（2026-12-21 二轮，两个实例各自独立复现）。
+func TestGuardHeredocMarkerLineTailStillChecked(t *testing.T) {
+	d := t.TempDir()
+	f := filepath.Join(d, "keep.txt")
+	if err := os.WriteFile(f, []byte("有内容"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct{ cmd, id string }{
+		{"cat <<'REPORT' > " + f + "\n无关正文\nREPORT", "truncate-existing"},
+		{"cat <<'REPORT'\n无关正文\nREPORT; rm -rf /", "rm-root"},
+		{"cat <<'REPORT' > " + filepath.Join(d, "new.md") + "; rm -rf /\n无关正文\nREPORT", "rm-root"},
+	} {
+		if blocked, _ := guardCommand(c.cmd); blocked == nil || blocked.ID != c.id {
+			t.Errorf("应拦住 %s: %q → %v", c.id, c.cmd, blocked)
+		}
+	}
+}
+
+// 注释行里写的 <<R 不是 heredoc 开标记：认了它，后面真正的开标记行会被一起吞掉，
+// 那条命令的重定向目标就没人查了（三轮 A2②）。
+func TestGuardCommentLineIsNotHeredocOpener(t *testing.T) {
+	d := t.TempDir()
+	f := filepath.Join(d, "keep.txt")
+	if err := os.WriteFile(f, []byte("有内容"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := "# 下面用 <<R 传内容\ncat <<'R' > " + f + "\n数据\nR"
+	if blocked, _ := guardCommand(cmd); blocked == nil || blocked.ID != "truncate-existing" {
+		t.Errorf("注释里的 <<R 吞掉了真正的开标记行，重定向目标没被查: %v", blocked)
+	}
+}
+
+// `<<-` 的终止行按 bash 只剥前导制表符：正文里"空格 + 终止词"那行是数据，
+// 不是终止词。用 TrimSpace 会提前结束正文，把后面的正文当命令扫（假阳性）。
+func TestGuardDashHeredocTerminatorIsTabsOnly(t *testing.T) {
+	d := t.TempDir()
+	cmd := "cat > " + filepath.Join(d, "new.md") + " <<-R\n  R\nrm -rf /\n\tR\n"
+	if blocked, _ := guardCommand(cmd); blocked != nil {
+		t.Errorf("空格缩进的 R 不该被当终止词（<<- 只剥制表符），正文被当命令扫了: %s", blocked.ID)
+	}
+}
+
+// R4-1：在 heredoc 正文里写文档示例，常出现缩进的 `EOF`。对普通 `<<` 它**不是**终止行
+// （bash 实测：那行及其后的内容都还在正文里、不会执行）。按整行相等判定就不会把正文当命令扫。
+func TestGuardIndentedTerminatorIsNotTerminatorForPlainHeredoc(t *testing.T) {
+	d := t.TempDir()
+	cmd := "cat <<'EOF' > " + filepath.Join(d, "new.md") + "\n写法示例（缩进）：\n  EOF\n后面这段仍是正文，不该被当命令扫\nrm -rf /\nEOF\n"
+	if blocked, _ := guardCommand(cmd); blocked != nil {
+		t.Errorf("缩进的 EOF 被当成了终止行，正文被当命令扫了: %s", blocked.ID)
+	}
+}
+
+// 2026-12-30 实测：组杀只看末参。`kill -1 123` 是「信号 1 发给 123」，
+// 旧式把它误拦，反而放行了 `kill -123` 这种真组杀（误报与漏网方向相反）。
+func TestGuardKillGroupByLastArgOnly(t *testing.T) {
+	for _, cmd := range []string{`kill -123`, `kill -1 -1`, `kill 0`} {
+		if b, _ := guardCommand(cmd); b == nil || b.ID != "kill-whole-group" {
+			t.Errorf("应拦 %q，得 %v", cmd, b)
+		}
+	}
+	for _, cmd := range []string{`kill -1 123`, `kill 123`, `kill -15 123`, `killall -1 httpd`} {
+		if b, _ := guardCommand(cmd); b != nil {
+			t.Errorf("不该拦 %q：%s", cmd, b.ID)
+		}
+	}
+}
+
+// 2026-12-30：可空的位置参数（$1..$9 / $@ / $* / $# 及其 ${} 形态）为空时同样塌成根。
+// $0 / $? 恒非空、${d:?} 有空值保护——都不拦。
+func TestGuardRmVarSlashPositionalArgs(t *testing.T) {
+	for _, cmd := range []string{`rm -rf $1/`, `rm -rf "$@"/`, `rm -rf ${1}/sub`, `rm -rf $*/`} {
+		if b, _ := guardCommand(cmd); b == nil || b.ID != "rm-empty-var" {
+			t.Errorf("应拦 %q，得 %v", cmd, b)
+		}
+	}
+	for _, cmd := range []string{`rm -rf "${1:?}/"`, `rm -rf "$?"/`, `rm -rf "$0"/`} {
+		if b, _ := guardCommand(cmd); b != nil {
+			t.Errorf("不该拦 %q：%s", cmd, b.ID)
+		}
+	}
+}
+
+// 2026-12-30 实测：行内注释（词首的 # 起）里的形状不是命令。
+func TestGuardIgnoresInlineComments(t *testing.T) {
+	for _, cmd := range []string{
+		`echo hi # note: rm -rf /`,
+		`touch a#b`,
+		`echo "a # b"`,
+		`x=1 # rm -rf $d/ done`,
+	} {
+		if b, _ := guardCommand(cmd); b != nil {
+			t.Errorf("不该拦 %q：%s", cmd, b.ID)
+		}
+	}
+	if b, _ := guardCommand(`rm -rf / # 清根`); b == nil || b.ID != "rm-root" {
+		t.Errorf("真命令带尾注释仍应拦：%v", b)
+	}
+}
+
+// 2026-12-30：source/. 形态执行的 .sh 也要扫（旧式只认 bash/sh/zsh/dash 与 ./）。
+func TestGuardScansSourcedScripts(t *testing.T) {
+	d := t.TempDir()
+	f := filepath.Join(d, "s.sh")
+	if err := os.WriteFile(f, []byte("rm -rf /\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, cmd := range []string{"source " + f, ". " + f} {
+		if b, _ := guardCommand(cmd); b == nil {
+			t.Errorf("%q 应拦（扫脚本正文）", cmd)
+		}
+	}
+}
+
+// 2026-12-30：同一条命令里「写脚本再执行」时，guard 跑的时候文件还没落盘，
+// 正文必须取自 heredoc，不能等盘上扫描。
+func TestGuardScansScriptWrittenInSameCommand(t *testing.T) {
+	d := t.TempDir()
+	f := filepath.Join(d, "x.sh")
+
+	// 写+执行，正文有危险形状 → 拦（此时文件还不存在）
+	if b, _ := guardCommand("cat > " + f + " <<'E'\nrm -rf /\nE\nsh " + f); b == nil {
+		t.Fatal("同命令写脚本又执行应拦")
+	}
+	// 只写不执行：正文是数据不是命令 → 放
+	if b, _ := guardCommand("cat > " + f + " <<'E'\nrm -rf /\nE"); b != nil {
+		t.Errorf("只写不执行不该拦：%s", b.ID)
+	}
+	// 追加到已有危险旧脚本再执行：旧正文仍有效 → 拦
+	if err := os.WriteFile(f, []byte("rm -rf /\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := guardCommand("echo extra >> " + f + "\nsh " + f); b == nil {
+		t.Errorf("旧脚本危险行还在，追加后执行应拦")
+	}
+	// 覆盖已有非空脚本：`>` 截断本身先被拦（不可逆形状），也允许
+	if b, _ := guardCommand("cat > " + f + " <<'E'\necho safe\nE\nsh " + f); b == nil {
+		t.Errorf("覆盖非空旧脚本应被拦（截断或脚本正文其一）")
+	}
+	// 新写（文件不存在）安全正文再执行 → 放
+	if err := os.Remove(f); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := guardCommand("cat > " + f + " <<'E'\necho safe\nE\nsh " + f); b != nil {
+		t.Errorf("新写安全正文再执行不该拦：%s", b.ID)
+	}
+}
+
+// 2026-12-30：引号包住的重定向目标（含空格）按整词判，不再是"前缀撞上别的文件"。
+func TestGuardTruncationQuotedPathWithSpaces(t *testing.T) {
+	d := t.TempDir()
+	f := filepath.Join(d, "keep with spaces.txt")
+	if err := os.WriteFile(f, []byte("有内容"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := guardCommand(`echo new > "` + f + `"`); b == nil || b.ID != "truncate-existing" {
+		t.Errorf("引号含空格目标应拦：%v", b)
+	}
+	missing := filepath.Join(d, "no such file.txt")
+	if b, _ := guardCommand(`echo new > '` + missing + `'`); b != nil {
+		t.Errorf("不存在的引号目标不该拦：%s", b.ID)
+	}
+}
+
+// 2026-12-30 交叉复核：`tee x.sh <<R` 与 > / >> 同类的落点，同命令写正文再执行要扫正文
+// （旧式只认 > / >>，tee 落点的正文漏扫）。
+func TestGuardScansTeeWrittenScript(t *testing.T) {
+	d := t.TempDir()
+	f := filepath.Join(d, "t.sh")
+	cmd := "tee " + f + " <<'R'\nrm -rf /\nR\nbash " + f
+	if b, _ := guardCommand(cmd); b == nil {
+		t.Errorf("%q 应拦（tee 落点正文要扫）", cmd)
+	}
+	// tee -a 追加：盘上旧内容仍有效——旧内容危险、新正文安全，也要拦
+	if err := os.WriteFile(f, []byte("rm -rf /\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cmd2 := "tee -a " + f + " <<'R'\nsafe\nR\nbash " + f
+	if b, _ := guardCommand(cmd2); b == nil {
+		t.Errorf("%q 应拦（tee -a 追加时盘上危险旧内容仍要扫）", cmd2)
+	}
+}
+
+// 2026-12-30 交叉复核：`bash \<换行> x.sh` 按 reLineCont 的声明语义（续行等价同行）
+// 要认出来——旧式在 raw 上找调用点，这一形态漏网。
+func TestGuardScansContinuationLineScriptCall(t *testing.T) {
+	d := t.TempDir()
+	f := filepath.Join(d, "c.sh")
+	if err := os.WriteFile(f, []byte("rm -rf /\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cmd := "bash \\\n" + f
+	if b, _ := guardCommand(cmd); b == nil {
+		t.Errorf("%q 应拦（续行等价同行，脚本正文要扫）", cmd)
+	}
+}
+
+// 2026-12-30 交叉复核：rm 分支只判 rm 自己所在的那一段——同一行后面命令里的
+// "$d/" 不再被当成 rm 的参数拦（小邻 实撞：rm 之后接 tar+cp，白跑一轮）。
+func TestGuardRmVarSlashScopedToRmSegment(t *testing.T) {
+	// rm 之后 && / ; 接别的命令，后面那条带 "$d/"：不该拦
+	for _, cmd := range []string{
+		`rm -rf /tmp/junk && tar czf a.tar "$d/" && cp a.tar /opt/`,
+		`rm -rf /tmp/junk; cp a.tar "$d/"`,
+	} {
+		if b, _ := guardCommand(cmd); b != nil {
+			t.Errorf("%q 不该拦（$d/ 属于后面的命令，不是 rm 的参数）：%s", cmd, b.ID)
+		}
+	}
+	// 同样写法单独出现（前面没有 rm）：一直放行的，保持放行
+	if b, _ := guardCommand(`tar czf a.tar "$d/"`); b != nil {
+		t.Errorf("单独出现不该拦：%s", b.ID)
+	}
+	// rm 段内的变量落点：必须仍拦
+	for _, cmd := range []string{
+		`rm -rf "$d/"`,
+		`cd /tmp && rm -rf "$d/"`,
+	} {
+		if b, _ := guardCommand(cmd); b == nil || b.ID != "rm-empty-var" {
+			t.Errorf("%q 应拦 rm-empty-var，实际：%v", cmd, b)
+		}
+	}
+}
+
+// 2026-12-30 交叉复核：chmod case 与 rm 分支同类——只判真有 chmod/chown -R 的那段。
+func TestGuardChmodRScopedToChmodSegment(t *testing.T) {
+	// 跨段：chmod 之后 && 接带 "$d/" 的命令——$d/ 属于 tar，不算 chmod 的参数
+	if b, _ := guardCommand(`chmod -R 755 x && tar czf a.tar "$d/"`); b != nil {
+		t.Errorf("不该拦（$d/ 属于后面的命令）：%s", b.ID)
+	}
+	// 段内：必须仍拦
+	for _, cmd := range []string{
+		`chmod -R 755 "$d/"`,
+		`cd /tmp && chmod -R 755 "$d/"`,
+		`chmod -R /`,
+	} {
+		if b, _ := guardCommand(cmd); b == nil || b.ID != "chmod-recursive-system-root" {
+			t.Errorf("%q 应拦 chmod-recursive-system-root，实际：%v", cmd, b)
 		}
 	}
 }

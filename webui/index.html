@@ -138,7 +138,7 @@
      琥珀色虚线框，区别于 user（蓝）/ bot（灰），模型侧它是独立 user 消息、非用户输入 */
   .msg.sys { justify-content: flex-start; }
   .msg.sys .bubble { background: rgba(255,180,84,.07); border: 1px dashed rgba(255,180,84,.45); font-size: 13px; color: var(--dim); max-width: 85%; }
-  /* 排队中标记（2026-08-31）：运行中发送的消息，本轮结束后由 drain 合并一起发出 */
+  /* 排队中标记（2026-08-31）：运行中发送的消息，本轮结束后由 drain 逐条发出 */
   .queue-tag { margin-top: 5px; font-size: 11px; color: var(--amber); }
   .piggy-tag { margin-top: 5px; font-size: 11px; color: var(--green); }
   /* 回到底部按钮（2026-09-14）：向上滚动看历史时出现，点击回底部并恢复自动跟随 */
@@ -173,6 +173,10 @@
   .ev.doom {
     background: rgba(255,107,107,.08); border: 1px solid rgba(255,107,107,.4);
     border-radius: 9px; padding: 7px 11px; color: var(--red);
+  }
+  .ev.notice {
+    background: rgba(120,170,255,.08); border: 1px solid rgba(120,170,255,.4);
+    border-radius: 9px; padding: 7px 11px; color: var(--purple);
   }
   .ev.bgstart {
     background: rgba(255,180,84,.08); border: 1px solid rgba(255,180,84,.4);
@@ -313,8 +317,9 @@
       <h1>💬 聊天
         <span class="sub" id="chatMeta"></span>
         <button class="small" onclick="resetSession()">🧹 重置会话</button>
-        <button class="small" id="compressBtn" onclick="manualCompress()" title="不等 token 阈值，立刻把最旧一批消息压成 summary（与自动压缩同一套分批口径）。run 进行中会被拒绝。">🗜️ 手动压缩上下文</button>
-        <button class="small" id="stripBtn" onclick="manualStripInjects()" title="把全部外部注入附件（inject 侧车）永久回写成文本提示：之后的调用不再发送原附件内容。只影响外部注入的附件，不碰工具结果。run 进行中也可点。">📎 剥离全部注入附件</button>
+        <button class="small" id="compressBtn" onclick="manualCompress()" title="不等 token 阈值，立刻把最旧一批消息压成 summary（与自动压缩同一套分批口径）。run 或排空进行中会被拒绝。">🗜️ 手动压缩上下文</button>
+        <button class="small" id="hardTruncBtn" onclick="manualHardTruncate()" title="直接丢弃，不问模型：① 全部外部注入附件换成文本存根（之后的调用不再发送原内容）② 按 context.hard_trunc_chars 裁掉最旧一批（被裁原文先落盘 session-records/，文本可 cat/grep 读回；附件已换成存根，存档里没有原附件内容）。不生成任何总结。run 或排空进行中会被拒绝。">✂️ 直接丢弃（附件+最旧）</button>
+        <button class="small" id="stripBtn" onclick="manualStripInjects()" title="把全部外部注入附件（inject 侧车）永久回写成文本提示：之后的调用不再发送原附件内容。只影响外部注入的附件；看图的图登记在工具结果里，也会一起换成存根。run 进行中也可点。">📎 剥离全部注入附件</button>
       </h1>
       <div id="chatBoxes"><button class="to-bottom" id="toBottomBtn" style="display:none">⬇ 回到底部</button></div>
       <div id="chatInputRow">
@@ -395,7 +400,7 @@
 
   <!-- ================= 配置 ================= -->
   <section class="page" id="page-config">
-    <h1>⚙️ 配置 <span class="sub">保存即生效：llm/context/tools/doom 即时热更新；带 ⚠重启 标记的段需重启进程</span></h1>
+    <h1>⚙️ 配置 <span class="sub">保存即生效：llm/context/tools/search/doom/heartbeat 即时热更新；带 ⚠重启 标记的段需重启进程</span></h1>
     <div class="cfg-scope">
       <span class="dim" id="cfgPatchFile" style="font-size:12px">落盘 config/user.json（重启恢复）</span>
     </div>
@@ -411,10 +416,17 @@
 
 <script>
 "use strict";
+/* API 令牌（2026-12-24）：服务端输出本页时把下面这个 AUTH_TOKEN 占位换成本实例的
+   server.auth_token（见 handleIndex）。所有 fetch 统一补 Authorization —— 不在每个调用点
+   写一遍：漏一个口就少一处防护，新增接口时也会忘记。
+   注意顺序："use strict" 必须是本块的第一句，插在它前面会让整页退化成 sloppy 模式。 */
+const AUTH_HEADER = "Bearer __AUTH_TOKEN__";
+const rawFetch = globalThis.fetch;
+globalThis.fetch = (u, o = {}) => rawFetch(u, { ...o, headers: { ...(o.headers || {}), "Authorization": AUTH_HEADER } });
 /* ================= 全局状态 ================= */
 const $ = (id) => document.getElementById(id);
 // 单实例（2026-09-09 多 agent 移除）：一个聊天框 DOM + 流式状态 + 常驻 /events 流。
-const state = { box: null, busy: false, seenRuns: [], stream: null, compressLive: new Map(), events: null };
+const state = { box: null, busy: false, stream: null, compressLive: new Map(), events: null };
 
 function getBox() {
   if (!state.box) {
@@ -429,7 +441,7 @@ function getBox() {
 
 async function showBox() {
   const b = getBox();
-  $("sendBtn").disabled = false; // 运行中发送 = 入队（与本轮合并一起发），不挡
+  $("sendBtn").disabled = false; // 运行中发送 = 入队（本轮结束后由 drain 逐条发出），不挡
   $("stopBtn").style.display = state.busy ? "" : "none";
   $("chatMeta").textContent = `会话 #${b.session ?? "-"} · ${state.busy ? "运行中…" : "空闲"}`;
   await restoreChatBox();
@@ -475,31 +487,35 @@ async function reloadChatBox() {
   await restoreChatBox();
 }
 
+function historyContent(c) {
+  if (!Array.isArray(c)) return c;
+  const text = c.filter((x) => x.type === "text").map((x) => x.text).join("\n");
+  const refs = c.filter((x) => x.type === "inject_ref").map((x) => x.ref).join(",");
+  const nImg = c.filter((x) => x.type === "image_url").length;
+  return (text ? text + "\n" : "") + `📎 ${refs || "附件"}${nImg ? `（图片 ×${nImg}）` : ""}`;
+}
 function renderHistoryEntry(e) {
+  if (e.role === "system") {
+    chatSysHtml(e.content);
+    return;
+  }
   if (e.role === "user") {
-    // /inject 附件消息的 content 是 parts 数组（2026-09-11）：渲染文本 + 附件徽标
-    if (Array.isArray(e.content)) {
-      const text = e.content.filter((x) => x.type === "text").map((x) => x.text).join("\n");
-      const nImg = e.content.filter((x) => x.type === "image_url").length;
-      const refs = e.content.filter((x) => x.type === "inject_ref").map((x) => x.ref).join(",");
-      chatUserHtml((text ? text + "\n" : "") + `📎 ${refs || "附件"}${nImg ? `（图片 ×${nImg}）` : ""}`);
-    // 历史消息不带语义类型（落盘格式里没有 kind）→ 这里只能继续按前缀分气泡。
-    // 只影响展示样式；要彻底去掉这条前缀依赖，得给会话消息加类型字段（动落盘
-    // 格式与 KV 前缀），不在本次改动范围内。
-    } else if (String(e.content).startsWith(BG_NOTICE_PREFIX) || String(e.content).startsWith(STATE_ITEM_PREFIX)) chatSysHtml(e.content); // 历史里的后台通知、状态层注入项都画系统气泡（2026-09-14 / 2026-11-30）
-    else chatUserHtml(e.content);
+    chatUserHtml(historyContent(e.content));
     return;
   }
   if (e.role === "assistant") {
     if (e.reasoning_content) chatAddHtml(evCard("thinking", "💭", "思考", e.reasoning_content));
     if (e.tool_calls?.length) for (const tc of e.tool_calls) {
+      if (tc.function?.name === "system_notice") { noticeCalls.set(tc.id, noticeKindOf(tc.function.arguments)); continue; }
       let args = "{}";
       try { args = prettyJson(JSON.parse(tc.function.arguments)); } catch { args = tc.function.arguments; }
       chatAddHtml(evCard("toolcall", "🔧", `调用 ${tc.function.name}`, args, `call ${String(tc.id).slice(0, 8)}`));
     }
     if (e.content) chatBotHtml(e.content);
   } else if (e.role === "tool") {
-    chatAddHtml(evCard("toolres", "📄", "工具返回", e.content, `call ${String(e.tool_call_id ?? "").slice(0, 8)}`));
+    const cid = e.tool_call_id ?? "";
+    if (noticeCalls.has(cid)) { noticeHtml(noticeCalls.get(cid), historyContent(e.content)); return; }
+    chatAddHtml(evCard("toolres", "📄", "工具返回", historyContent(e.content), `call ${String(cid).slice(0, 8)}`));
   }
 }
 
@@ -568,11 +584,11 @@ function toast(msg, isErr) {
   // 长消息（带文件路径）多留一会儿，否则来不及看就被抹掉
   setTimeout(() => d.remove(), isErr ? 6000 : (msg.length > 60 ? 9000 : 3500));
 }
-function fmtBytes(n) {
+// 界面各处喂进来的都是**字符数**（*_chars、.length），不是字节：按 KB/MB 显示会把 12 万字符
+// 说成 117 KB，读的人据此估上下文余量就会估错。数字照常千分位，单位写"字符"。
+function fmtChars(n) {
   if (n == null) return "-";
-  if (n < 1024) return n + " B";
-  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + " KB";
-  return (n / 1024 / 1024).toFixed(2) + " MB";
+  return n.toLocaleString("en-US") + " 字符";
 }
 function fmtDur(ms) {
   if (ms == null) return "-";
@@ -740,29 +756,41 @@ function chatUserHtml(text, queued) {
   const tag = queued ? `<div class="queue-tag">⏳ 排队中</div>` : "";
   chatAddHtml(`<div class="msg user"><div class="bubble">${esc(text)}${tag}</div></div>`);
 }
-function chatBotHtml(text) {
-  // bot 回复渲染 markdown（2026-09-09）；user 气泡保持纯文本
-  chatAddHtml(`<div class="msg bot"><div class="bubble md">${md(text)}</div></div>`);
+function chatBotHtml(text, queued) {
+  const tag = queued ? `<div class="queue-tag">⏳ 排队中</div>` : "";
+  chatAddHtml(`<div class="msg bot"><div class="bubble md">${md(text)}${tag}</div></div>`);
 }
 function chatUser(text, queued) {
   chatUserHtml(text, queued);
   $("chatInput").value = "";
 }
-/* 后台结果通知（2026-09-14 空闲发车）：与 server formatBackgroundNotice 同前缀。
- * 自动发车轮 / 队列里的这类消息画成系统气泡，不当作用户输入 */
-const BG_NOTICE_PREFIX = "（系统通知：";
-// 状态层注入项在会话里就是一条 role=user 的消息（Go 侧 StateMarker）。不归类的话，
-// 我注册的文件全文会在界面上画成"主人说的话"。与后台通知同族处理：系统气泡。
-const STATE_ITEM_PREFIX = "[状态层]";
-/* 队列条目的语义（2026-10-25）：服务端现在随队列/事件带 kind（bg_notice / user），
- * 有 kind 就按 kind 分气泡；kind 缺失（旧服务端、或本就没有类型的通道如 /history、
- * run_msg）退回前缀判定。前缀判定是展示层的降级路径，不再参与任何行为判定。 */
+/* system_notice 容器：第三方与系统写进来的话不再是 assistant 正文，而是一对
+ * {tool_calls: system_notice kind} + tool{正文}。前端把 tool 那侧渲染成一行系统提示。 */
+const NOTICE_KINDS = {
+  heartbeat: ["💓", "心跳"], bg_notice: ["📦", "后台任务完成"],
+  doom_warn: ["⚠️", "重复调用警告"], doom_stop: ["⛔", "强制停止"],
+  orphan_tool: ["🧩", "被裁窗的工具结果"],
+  summary: ["📝", "历史摘要"], state_snapshot: ["🧭", "状态层"],
+};
+const noticeCalls = new Map(); // call_id → kind（历史与实时都先记下调用，再在结果侧渲染）
+function noticeKindOf(args) {
+  try { const k = JSON.parse(args).kind; return typeof k === "string" ? k : ""; } catch { return ""; }
+}
+function noticeHtml(kind, text) {
+  const [icon, label] = NOTICE_KINDS[kind] || ["ℹ️", "系统提示"];
+  chatAddHtml(evCard("notice", icon, label, String(text ?? "")));
+}
 function queueItems(d) {
   if (Array.isArray(d.queued_items)) return d.queued_items;
-  return (d.queued || []).map((t) => ({ text: String(t), kind: null }));
+  return (d.queued || []).map((t) => ({ text: String(t), kind: "user" }));
 }
-function isBgMsg(it) {
-  return it.kind ? it.kind === "bg_notice" : String(it.text).startsWith(BG_NOTICE_PREFIX);
+function roleSelector(role) {
+  return role === "assistant" ? ".msg.bot .bubble" : role === "system" ? ".msg.sys .bubble" : ".msg.user .bubble";
+}
+function chatRoleHtml(role, text, queued) {
+  if (role === "assistant") return chatBotHtml(text, queued);
+  if (role === "system") return chatSysHtml(text, queued);
+  chatUserHtml(text, queued);
 }
 function chatSysHtml(text, queued) {
   const tag = queued ? `<div class="queue-tag">⏳ 排队中</div>` : "";
@@ -860,7 +888,7 @@ function compressLiveEndAll() {
 }
 function evCard(cls, icon, title, detailBody, badge) {
   return `<div class="ev ${cls}">
-    <div class="evhead">${icon} <b>${esc(title)}</b>${badge ? `<span class="dim" style="font-size:11px">${badge}</span>` : ""}</div>
+    <div class="evhead">${icon} <b>${esc(title)}</b>${badge ? `<span class="dim" style="font-size:11px">${esc(badge)}</span>` : ""}</div>
     ${detailBody ? `<details open><summary>详情（点击折叠/展开）</summary><pre>${esc(detailBody)}</pre></details>` : ""}
   </div>`;
 }
@@ -868,26 +896,19 @@ function handleChatEvent(type, data) {
   switch (type) {
     case "run_start": {
       const b = getBox();
-      const key = `${data.session}:${data.index ?? 0}`;
-      if (!state.seenRuns.includes(key)) state.seenRuns.push(key);
       b.session = data.session;
       syncUi(true);
       clearQueueTags();
       break;
     }
     case "run_msg": {
-      // merged 轮跳过（文本是"【第 N 条】…"拼接）。去重：框内已有相同文本的气泡则跳过。
-      if (data.kind === "merged") break;
       const msg = String(data.message ?? "");
       if (!msg) break;
-      // run_msg 的 kind 是 run 级（user/merged），不是消息语义 → 这里仍按前缀分
-      // 气泡（纯展示）。彻底修需要 run 级也带消息语义类型，超出本次范围。
-      const isBg = msg.startsWith(BG_NOTICE_PREFIX);
-      const pre = msg.slice(0, isBg ? 80 : 40); // 后台通知前 40 字符常相同（同工具），加长区分
-      const bb = getBox();
-      const dup = Array.from(bb.el.querySelectorAll(isBg ? ".msg.sys .bubble" : ".msg.user .bubble"))
+      const role = data.role || "user";
+      const pre = msg.slice(0, role === "assistant" ? 80 : 40);
+      const dup = Array.from(getBox().el.querySelectorAll(roleSelector(role)))
         .some((x) => x.textContent?.startsWith(pre));
-      if (!dup) isBg ? chatSysHtml(msg) : chatUserHtml(msg);
+      if (!dup) chatRoleHtml(role, msg);
       break;
     }
     case "run_end":
@@ -909,16 +930,27 @@ function handleChatEvent(type, data) {
       compressLiveEndAll();
       chatAddHtml(evCard("doom", "⏹", "已中断", "用户手动停止（/stop），已生成内容保留进会话"));
       break;
+    case "truncated":
+      streamEnd();
+      chatAddHtml(evCard("doom", "✂️", "本轮未收尾：输出被 max_tokens 截断", "", `已生成 ${fmtChars(data.chars || 0)}`));
+      break;
+    case "partial_kept":
+      streamEnd();
+      chatAddHtml(evCard("doom", "⚠️", "本轮未收尾：LLM 流中途断开", "", `已生成 ${fmtChars(data.chars || 0)}`));
+      break;
     case "tool_call": {
+      if (data.name === "system_notice") { noticeCalls.set(data.call_id, noticeKindOf(JSON.stringify(data.args ?? {}))); break; }
       streamEnd();
       const args = prettyJson(data.args);
       chatAddHtml(evCard("toolcall", "🔧", `调用 ${data.name}`, args, `call ${data.call_id.slice(0, 8)}`));
       break;
     }
     case "tool_result": {
+      if (data.name === "system_notice") { noticeHtml(noticeCalls.get(data.call_id), data.content || ""); break; }
       const badge = [
+        (data.inject_refs || []).length ? `📎 ${data.inject_refs.join(",")}` : "",
         data.backgrounded ? "⏳ 已转后台" : "",
-        data.truncated ? `截断 · 全文 ${fmtBytes(data.total_chars)} · 显示前 ${fmtBytes((data.content || "").length)}` : "",
+        data.truncated ? `截断 · 全文 ${fmtChars(data.total_chars)} · 显示前 ${fmtChars((data.content || "").length)}` : "",
       ].filter(Boolean).join(" · ");
       chatAddHtml(evCard("toolres", "📄", `${data.name} 返回`, data.content || "", badge || "完成"));
       break;
@@ -926,29 +958,20 @@ function handleChatEvent(type, data) {
     case "bg_start":
       chatAddHtml(evCard("bgstart", "⏳", `前台超时，${data.tool_name} 转后台继续`, `前台等待上限 ${fmtDur(data.timeout_ms)}；完成后结果搭车随下一条消息发出，agent 空闲时自动发车单独处理（2026-09-14）`));
       break;
-    case "bg_piggyback":
-      chatAddHtml(evCard("bgstart", "🚗", `${data.tool_name} 后台结果已搭车（${data.ok ? "成功" : "失败"}）`, `结果 ${fmtBytes(data.result_chars)}，已注入到本条消息之前、与本次 LLM 调用一起发出（轮内注入，不额外加 LLM 调用）`));
-      break;
     case "user_piggyback": {
-      // 轮内搭车注入（2026-09-09）：运行中消息被取走注入上下文。
-      // 找已有气泡标"🚗 已搭车"；找不到（刷新过）→ 补画气泡。
-      // 后台通知（2026-09-20 修）同 run_msg 口径：画 sys 气泡不画 user 气泡——
-      // 旧实现一律查/画 .msg.user，排队时已画的 sys 气泡找不到，补画的 user 气泡
-      // 让后台通知"排队成功后从用户侧发出"，且同一文本双气泡重复渲染。
       const msg = String(data.message ?? "");
       if (!msg) break;
-      const isBg = data.msg_kind ? data.msg_kind === "bg_notice" : msg.startsWith(BG_NOTICE_PREFIX);
-      const pre = msg.slice(0, isBg ? 80 : 40);
-      const box = getBox().el;
-      const bub = Array.from(box.querySelectorAll(isBg ? ".msg.sys .bubble" : ".msg.user .bubble"))
+      const role = data.role || "user";
+      const pre = msg.slice(0, role === "assistant" ? 80 : 40);
+      const bub = Array.from(getBox().el.querySelectorAll(roleSelector(role)))
         .find((x) => x.textContent?.startsWith(pre));
       if (bub) {
-        bub.querySelector(".queue-tag")?.remove(); // 已被取走：摘"排队中"标记
+        bub.querySelector(".queue-tag")?.remove();
         if (!bub.querySelector(".piggy-tag")) {
           bub.insertAdjacentHTML("beforeend", '<div class="piggy-tag">🚗 已搭车注入</div>');
         }
       } else {
-        isBg ? chatSysHtml(msg) : chatUserHtml(msg);
+        chatRoleHtml(role, msg);
       }
       break;
     }
@@ -957,7 +980,7 @@ function handleChatEvent(type, data) {
       break;
     case "compress": {
       compressLiveEnd(data.scope);
-      const badge = data.text ? `${fmtBytes(data.before_chars)} → ${fmtBytes(data.after_chars)}${data.truncated ? " · ⚠正文超上限已硬截断" : ""}` : ""; // 没正文的事件（重试/降级）只有那行 detail，不画"→ 0B"
+      const badge = data.text ? `${fmtChars(data.before_chars)} → ${fmtChars(data.after_chars)}${data.truncated ? " · ⚠正文超上限已硬截断" : ""}` : ""; // 没正文的事件（重试/降级）只有那行 detail，不画"→ 0 字符"
       let body = "";
       if (data.thinking) body += `【压缩轮思考】\n${data.thinking}\n\n`;
       if (data.text) body += `【压缩后内容】\n${data.text}`;
@@ -965,12 +988,6 @@ function handleChatEvent(type, data) {
       chatAddHtml(evCard("compress", "🗜️", `上下文压缩 [${data.scope}]`, body, badge));
       break;
     }
-    case "doom_warn":
-      chatAddHtml(evCard("doom", "⚠️", "死循环警告", data.detail));
-      break;
-    case "doom_stop":
-      chatAddHtml(evCard("doom", "⛔", "死循环强停", data.detail));
-      break;
     case "error":
       streamEnd();
       chatAddHtml(evCard("doom", "❌", "运行出错", data.message));
@@ -1002,13 +1019,13 @@ function syncUi(running) {
 function chatFinish() { syncUi(false); }
 
 /* ============ 事件取用：短轮询 GET /events/poll（2026-10-18 健壮性修 B） ============
- * 内核把事件按"发车"打包进内存批次缓冲（每批带全局递增号，保留最近 10 批 / 3MB），
+ * 内核把事件按"发车"打包进内存批次缓冲（每批带全局递增号，保留最近 200 批 / 3MB），
  * 前端带自己的游标来取增量。
  *
  * 为什么不再用 EventSource：旧模型里 run 的 emit 直接往每个 SSE 连接写 socket，
  * 一个挂起的标签页（被系统冻结、断网、代理缓冲）就能把 run 卡在那次写上——期间读不到
  * LLM 的新字节 → 空闲计时器误判"模型没响应" → 本轮被判超时失败；压缩更会被连累：
- * 3 次空闲重试全被同一个卡住的客户端掐住，第 3 次触发硬截断，最老一批上下文没有
+ * 累计 5 次空闲重试全被同一个卡住的客户端掐住，第 5 次触发硬截断，最老一批上下文没有
  * summary 就没了。现在 run 只写内存，谁慢谁自己落后，互不影响，也不踢任何客户端。
  *
  * 代价（如实）：打字机从逐 token 变成每 ~200ms 一段；落后超过缓冲窗口时服务端会
@@ -1018,10 +1035,6 @@ function eventsFor() {
   if (state.events) return state.events;
   const h = {};
   const on = (name, fn) => { h[name] = (d) => { try { fn(d); } catch (e) { console.error("[events]", name, e); } }; };
-  on("hello", (d) => {
-    syncUi(d.running);
-    for (const it of queueItems(d)) isBgMsg(it) ? chatSysHtml(it.text, true) : chatUserHtml(it.text, true);
-  });
   on("enqueued", (d) => {
     if (d.running) {
       const b = getBox();
@@ -1037,15 +1050,14 @@ function eventsFor() {
   on("run_end", (d) => handleChatEvent("run_end", d));
   on("delta", (d) => handleChatEvent("delta", d));
   on("stopped", (d) => handleChatEvent("stopped", d));
+  on("truncated", (d) => handleChatEvent("truncated", d));
+  on("partial_kept", (d) => handleChatEvent("partial_kept", d));
   on("tool_call", (d) => handleChatEvent("tool_call", d));
   on("tool_result", (d) => handleChatEvent("tool_result", d));
   on("bg_start", (d) => handleChatEvent("bg_start", d));
-  on("bg_piggyback", (d) => handleChatEvent("bg_piggyback", d));
   on("user_piggyback", (d) => handleChatEvent("user_piggyback", d));
   on("compress", (d) => handleChatEvent("compress", d));
   on("compress_delta", (d) => handleChatEvent("compress_delta", d));
-  on("doom_warn", (d) => handleChatEvent("doom_warn", d));
-  on("doom_stop", (d) => handleChatEvent("doom_stop", d));
   on("error", (d) => { if (d && d.message) handleChatEvent("error", d); });
   on("done", (d) => handleChatEvent("done", d));
 
@@ -1083,6 +1095,11 @@ function eventsFor() {
       const r = await fetch("/events/poll?since=" + q, { cache: "no-store" });
       if (!r.ok) throw new Error("HTTP " + r.status);
       const j = await r.json();
+      if (ev.cursor != null && (j.latest ?? 0) < ev.cursor) { // latest 在两次 poll 间单调不减：比游标还小只可能是服务端重启、日志归零
+        ev.cursor = null;                        // 不这样处理，旧游标会静默卡死到刷新为止（小和 2026-12-24）
+        reloadChatBox();
+        return;
+      }
       for (const b of (j.batches || [])) {
         for (const f of (b.frames || [])) dispatchFrame(f);
         ev.cursor = b.seq;
@@ -1102,20 +1119,21 @@ function eventsFor() {
 }
 
 /* 队列状态轮询（2s）：running 以服务端为准（含活动 drain，多轮间隙不闪），
- * 排队消息补显"排队中"气泡（重连/hello 错过的兜底）。事件驱动为主，轮询只做对齐。 */
+ * 排队消息补显"排队中"气泡（事件帧有缺口时的兜底）。事件驱动为主，轮询只做对齐。 */
 let queueTimer = null;
 function refreshQueue() {
   api("/queue")
     .then((j) => {
       syncUi(j.running);
       const b = getBox();
-      for (const it of queueItems(j)) {
+      // 通知类（心跳/后台完成）不预览：它们落会话时是系统写的容器，不是待发的用户气泡。
+      for (const it of queueItems(j).filter((x) => !NOTICE_KINDS[x.kind])) {
         const m = it.text;
-        const isBg = isBgMsg(it);
-        const pre = String(m).slice(0, isBg ? 80 : 40);
-        const els = Array.from(b.el.querySelectorAll(isBg ? ".msg.sys .bubble" : ".msg.user .bubble"));
+        const role = "user"; // 队列里剩下的只有用户消息（通知类已按 kind 滤掉，落会话时是容器）
+        const pre = String(m).slice(0, role === "assistant" ? 80 : 40);
+        const els = Array.from(b.el.querySelectorAll(roleSelector(role)));
         const hit = els.find((x) => x.textContent?.startsWith(pre));
-        if (!hit) isBg ? chatSysHtml(m, true) : chatUserHtml(m, true);
+        if (!hit) chatRoleHtml(role, m, true);
         else if (!hit.querySelector(".queue-tag")) hit.insertAdjacentHTML("beforeend", `<div class="queue-tag">⏳ 排队中，将随本轮结束一起发出</div>`);
       }
     })
@@ -1128,7 +1146,7 @@ function startQueuePolling() {
 function stopQueuePolling() { if (queueTimer) { clearInterval(queueTimer); queueTimer = null; } }
 /* 发送消息（2026-08-31 改走 /enqueue + /events）：
  * - 空闲：入队立即处理（running=false），气泡无标记。
- * - 运行中：入队不触发 run，气泡带"排队中"；本轮结束后 drain 把积攒消息合并成一条发出。
+ * - 运行中：入队不触发 run，气泡带"排队中"；本轮结束后 drain 逐条发出。
  * 显示统一由常驻 /events 流驱动（handleChatEvent），本函数只管入队 + 乐观气泡。 */
 async function sendChat() {
   const input = $("chatInput");
@@ -1160,7 +1178,7 @@ async function stopChat() {
    取代旧"LLM 4xx 三级回退"的第一级——机器不再靠状态码猜上下文超长，由人判断。
    请求会阻塞到压缩 LLM 调用结束（几十秒到几分钟），进度经 SSE 的 compress 卡片实时可见。 */
 async function manualCompress() {
-  if (state.busy) { toast("run 进行中：等本轮结束再手动压缩", true); return; }
+  if (state.busy) { toast("run 或排空进行中：等本轮结束再手动压缩", true); return; }
   if (!confirm("手动压缩上下文？\n不等阈值，立刻把最旧一批消息（保留预算之外的）交给 LLM 压成 summary。\n要等一次 LLM 调用，可能几十秒到几分钟。")) return;
   const btn = $("compressBtn"), meta = $("chatMeta"), old = btn.textContent;
   btn.disabled = true; btn.textContent = "🗜️ 压缩中…";
@@ -1181,8 +1199,31 @@ async function manualCompress() {
    调用不再发送原附件内容（永久，不是本轮请求级）。取代旧"三级回退"的第二/三级
    ——旧阶梯靠硬编码 400/413/415 猜"附件撑爆请求体"，换后端就不成立。
    run 进行中允许：坏附件卡住 run 时这是自救路径（只改引用解析结果，不动会话结构）。 */
+// 手动「直接丢弃」（POST /hard-truncate，2026-12-14）：剥附件 + 裁最旧一批，一次点完。
+// 与「手动压缩上下文」的区别是不问模型、不生成总结 —— 要的就是"直接丢"。裁掉的原文先在
+// session-records/ 落盘，指针会进摘要条目，之后能 cat/grep 读回。事件走 /events 的 compress
+// 帧（与压缩同一张卡片），所以这里不额外做流式活卡。
+async function manualHardTruncate() {
+  if (state.busy) { toast("run 或排空进行中：等本轮结束再直接丢弃", true); return; }
+  if (!confirm("直接丢弃？\n1) 全部外部注入附件 → 文本存根（之后的调用不再发送原内容）\n2) 最旧一批原文 → 按 context.hard_trunc_chars 裁掉（不调 LLM、不生成总结）\n被裁掉的原文会先落盘到 session-records/，文本能读回；附件已换成存根，原文不在里面。这一步不可撤销。")) return;
+  const btn = $("hardTruncBtn"), meta = $("chatMeta"), old = btn.textContent;
+  btn.disabled = true; btn.textContent = "✂️ 丢弃中…";
+  meta.textContent = "直接丢弃中…";
+  try {
+    const j = await apiPost("/hard-truncate", {});
+    // 不加分级前缀：这个动作有两半（剥附件 / 裁最旧），detail 里已各自说清真假，
+    // "未丢弃"这个前缀会把已经做成的那一半盖掉（2026-12-14 四位同伴同一条）。
+    toast(j.detail || (j.ok ? "已丢弃" : "未丢弃"), !j.ok);
+    loadStatus();
+  } catch (e) {
+    toast("直接丢弃失败：" + e.message, true);
+  } finally {
+    btn.disabled = false; btn.textContent = old; meta.textContent = "";
+  }
+}
+
 async function manualStripInjects() {
-  if (!confirm("剥离全部注入附件？\n把本会话全部外部注入附件永久回写成文本提示：之后的每次调用都不再发送原附件内容。\n永久生效、不可撤销（要恢复只能重新注入）。\n只影响外部注入的附件，不碰工具结果。")) return;
+  if (!confirm("剥离全部注入附件？\n把本会话全部外部注入附件永久回写成文本提示：之后的每次调用都不再发送原附件内容。\n永久生效、不可撤销（要恢复只能重新注入）。\n只影响外部注入的附件；看图的图登记在工具结果里，也会一起换成存根。")) return;
   const btn = $("stripBtn"), old = btn.textContent;
   btn.disabled = true; btn.textContent = "📎 剥离中…";
   try {
@@ -1212,7 +1253,6 @@ async function resetSession() {
                                  : `会话已重置 → #${j.session}（空会话，未落盘）`));
     const b = state.box;
     if (b) { b.el.innerHTML = ""; b.loaded = false; b.session = j.session; }
-    state.seenRuns = [];
     state.stream = null;
     compressLiveEndAll();
     refreshQueue();
@@ -1227,14 +1267,14 @@ async function loadStatus() {
   $("stMeta").textContent = `会话 #${s.session} · ${s.running ? "运行中" : "空闲"}`;
   await getCtxLimit();
   $("stContext").innerHTML = `
-    <div class="kv"><b>消息</b><span>${s.context.messages} 条（${fmtBytes(s.context.msg_chars)}）</span></div>
-    <div class="kv"><b>历史总结（窗口）</b><span>${s.context.summary_count || 0} / ${s.context.summary_limit ?? "-"} 条（正文合计 ${fmtBytes(s.context.summary_chars)}）${s.context.summary_truncated ? ` · 其中 ${s.context.summary_truncated} 条已硬截断（上限 ${s.context.summary_max_chars} 字符/条）` : ""}</span></div>
+    <div class="kv"><b>消息</b><span>${s.context.messages} 条（${fmtChars(s.context.msg_chars)}）</span></div>
+    <div class="kv"><b>历史总结（窗口）</b><span>${s.context.summary_count || 0} / ${s.context.summary_limit ?? "-"} 条（正文合计 ${fmtChars(s.context.summary_chars)}）${s.context.summary_truncated ? ` · 其中 ${s.context.summary_truncated} 条已硬截断（上限 ${s.context.summary_max_chars} 字符/条）` : ""}</span></div>
     ${(s.context.summaries || []).map(sm => `<div class="kv"><b>·</b><span class="mono" style="font-size:12px">${sm.count ? sm.count + " 条 · " : ""}${sm.chars} 字符${sm.truncated ? ` · ⚠硬截断（原 ${sm.orig_chars}）` : ""} · ${new Date(sm.created_at).toISOString().slice(0,16)} · 原文 ${esc(sm.record_file || "-")}</span></div>`).join("")}
     <div class="kv"><b>总 token（估算）</b><span class="mono">${s.context.total_tokens}${ctxLimitHint(s.context.total_tokens)}（消息 ${s.context.msg_tokens} + 总结 ${s.context.summary_tokens}${s.context.state_snapshot_tokens ? ` + 状态层快照 ${s.context.state_snapshot_tokens}` : ''}）</span></div>
     <div class="kv"><b>上下文构成</b><span class="mono" style="font-size:12px">[summaries ×${s.context.summary_count || 0}] → [messages ×${s.context.messages}]</span></div>`;
   $("stPrompt").innerHTML = `
     <div class="kv"><b>来源</b><span>${s.system_prompt.fallback ? '<span class="tag pause">内置默认（目录缺失）</span>' : esc(s.system_prompt.files.map((f) => f.name).join(", "))}</span></div>
-    <div class="kv"><b>总长度</b><span>${fmtBytes(s.system_prompt.chars)}</span></div>`;
+    <div class="kv"><b>总长度</b><span>${fmtChars(s.system_prompt.chars)}</span></div>`;
   // 后台任务拆两框（2026-10-14）：进行中全部，已完成按完成时间（started_at+duration_ms）倒序取最近 5 个。
   // 后端 Snapshot() 遍历 map，返回顺序随机，所以两个列表都必须自己排序。
   const bgRow = (t) => `<tr>
@@ -1261,7 +1301,7 @@ async function loadStatus() {
   $("stCompress").innerHTML = s.compress.length
     ? s.compress.slice().reverse().map((e) => `<div style="padding:5px 0;border-bottom:1px solid rgba(42,52,68,.5);font-size:12.5px">
         <span class="tag" style="color:var(--purple)">${esc(e.scope)}</span> <span class="dim">${timeAgo(e.at)}</span>
-        <div style="font-size:12px">${esc(e.detail)} · <span class="mono">${fmtBytes(e.before)} → ${fmtBytes(e.after)}${e.truncated ? " · ⚠正文超上限已硬截断" : ""}</span></div></div>`).join("")
+        <div style="font-size:12px">${esc(e.detail)} · <span class="mono">${fmtChars(e.before)} → ${fmtChars(e.after)}${e.truncated ? " · ⚠正文超上限已硬截断" : ""}</span></div></div>`).join("")
     : '<div class="empty">暂无压缩记录</div>';
   $("stDoom").innerHTML = s.doom.length
     ? s.doom.slice().reverse().map((e) => `<div style="padding:5px 0;border-bottom:1px solid rgba(42,52,68,.5);font-size:12.5px">
@@ -1277,11 +1317,11 @@ async function loadStatus() {
     $("stStateN").textContent = `在册 ${items.length} / ${st.max_files} 个`;
     $("stState").innerHTML = (items.length
       ? `<table><tr><th>文件</th><th>字符</th></tr>${items.map((it) => `<tr><td class="mono" style="font-size:12px">${esc(it.path)}</td><td class="mono">${it.missing ? '<span class="tag fail">当前读不到</span>' : it.chars + (it.chars > st.max_chars ? ' <span class="tag fail">超单文件上限，不会注入</span>' : "")}</td></tr>`).join("")}</table>`
-      : '<div class="empty">状态层为空（我用内置的 state 工具，或外部经 POST /state/add 注册文件）</div>')
+      : '<div class="empty">状态层为空（我用内置的 state 工具注册文件）</div>')
       + `<div class="kv" style="margin-top:8px"><b>上限</b><span>${st.max_files} 个文件 · 单文件 ${st.max_chars} 字符</span></div>`
-      + `<div class="kv"><b>上下文里的状态注入项</b><span>${s.context.state_items || 0} 条（${fmtBytes(s.context.state_item_chars || 0)}；这部分已计入上面"消息"那一栏，不重复加）</span></div>`
+      + `<div class="kv"><b>上下文里的状态注入项</b><span>${s.context.state_items || 0} 条（${fmtChars(s.context.state_item_chars || 0)}；这部分已计入上面"消息"那一栏，不重复加）</span></div>`
       + (s.context.state_snapshot_chars
-        ? `<div class="kv"><b>快照（压缩后按注册表重建）</b><span>${fmtBytes(s.context.state_snapshot_chars)} · ${s.context.state_snapshot_tokens || 0} tok（已计入总 token）</span></div>`
+        ? `<div class="kv"><b>快照（压缩后按注册表重建）</b><span>${fmtChars(s.context.state_snapshot_chars)} · ${s.context.state_snapshot_tokens || 0} tok（已计入总 token）</span></div>`
         : `<div class="kv"><b>快照</b><span class="dim">还没有——第一次压缩时按注册表重建一份</span></div>`);
   } catch (e) {
     $("stStateN").textContent = "";
@@ -1299,7 +1339,7 @@ async function loadPrompts() {
   $("promptHead").innerHTML =
     `目录：<span class="mono">${j.dir ? esc(j.dir) : "无（使用内置默认提示词）"}</span> · ` +
     (j.fallback ? '<span class="tag pause">回退内置默认</span>' : "") +
-    ` 总长度 ${fmtBytes(j.chars)}`;
+    ` 总长度 ${fmtChars(j.chars)}`;
   if (!j.dir) {
     $("promptFileList").innerHTML = "";
     $("pfEditorWrap").style.display = "none";
@@ -1309,18 +1349,22 @@ async function loadPrompts() {
   }
   $("pfNoDir").style.display = "none";
   $("promptFileList").innerHTML = j.files.length
-    ? j.files.map((f) => `<span class="pf-chip ${f.name === pfCurrent ? "active" : ""}" onclick="pfOpen('${esc(f.name)}')">${esc(f.name)} <span class="dim">${fmtBytes(f.chars)}</span></span>`).join("")
+    ? j.files.map((f) => `<span class="pf-chip ${f.name === pfCurrent ? "active" : ""}" onclick="pfOpen('${esc(f.name)}')">${esc(f.name)} <span class="dim">${fmtChars(f.chars)}</span></span>`).join("")
     : '<span class="dim" style="font-size:12px">目录里没有 .md 文件（当前回退内置提示词）。在下方新建一个 .md 吧。</span>';
   if (pfCurrent && !j.files.some((f) => f.name === pfCurrent)) pfCurrent = null;
 }
 async function pfOpen(name) {
+  if (pfCurrent !== null && name !== pfCurrent && $("pfText").dataset.dirty === "1") {
+    if (!confirm(`当前 "${pfCurrent}" 有未保存修改，放弃并打开 "${name}"？`)) return;
+  }
   pfCurrent = name;
   try {
     const j = await api(`/prompts/file?name=${encodeURIComponent(name)}`);
     $("pfEditorWrap").style.display = "";
     $("pfName").textContent = name;
-    $("pfChars").textContent = fmtBytes(j.content.length);
+    $("pfChars").textContent = fmtChars(j.content.length);
     $("pfText").value = j.content;
+    $("pfText").dataset.dirty = "0"; // 换文件就是把编辑器换成另一份内容：脏标记随内容一起换掉（小鲸/小和）
     loadPrompts();
   } catch (e) { toast(e.message, true); }
 }
@@ -1335,7 +1379,7 @@ function pfNew() {
   $("pfNewName").value = "";
   $("pfEditorWrap").style.display = "";
   $("pfName").textContent = name + "（新文件）";
-  $("pfChars").textContent = "0 B";
+  $("pfChars").textContent = "0 字符";
   $("pfText").value = "";
   $("pfText").dataset.dirty = "0";
   loadPrompts();
@@ -1343,14 +1387,14 @@ function pfNew() {
 }
 $("pfText")?.addEventListener?.("input", function () {
   this.dataset.dirty = "1";
-  $("pfChars").textContent = fmtBytes(this.value.length) + " · 未保存";
+  $("pfChars").textContent = fmtChars(this.value.length) + " · 未保存";
 });
 async function pfSave() {
   if (!pfCurrent) return;
   try {
     const j = await apiPost("/prompts/file", { name: pfCurrent, content: $("pfText").value });
     $("pfText").dataset.dirty = "0";
-    $("pfChars").textContent = fmtBytes($("pfText").value.length);
+    $("pfChars").textContent = fmtChars($("pfText").value.length);
     toast(j.reloaded ? `已保存并重载，当前生效文件：${j.files.join(", ")}` : `已保存（非 .md，点"重载目录"生效）`);
     loadPrompts();
   } catch (e) { toast(e.message, true); }
@@ -1358,7 +1402,7 @@ async function pfSave() {
 async function pfReload() {
   try {
     const j = await apiPost("/prompts/reload", {});
-    toast(`已重载：${j.fallback ? "回退内置提示词" : j.files.join(", ")}（${fmtBytes(j.chars)}）`);
+    toast(`已重载：${j.fallback ? "回退内置提示词" : j.files.join(", ")}（${fmtChars(j.chars)}）`);
     loadPrompts();
   } catch (e) { toast(e.message, true); }
 }
@@ -1373,26 +1417,32 @@ const CFG_SCHEMA = [
     { key: "base_url", label: "base_url（OpenAI 兼容地址）", type: "text" },
     { key: "model", label: "model", type: "text" },
     { key: "api_key", label: "api_key（可空）", type: "text" },
-    { key: "timeout_sec", label: "timeout_sec：非流式请求整体超时（秒）", type: "number", note: "1–86400" },
+    { key: "timeout_sec", label: "timeout_sec：流式空闲超时的下限（秒，实际取 max(本值, 10 分钟)）", type: "number", note: "1–86400" },
     { key: "stream_idle_sec", label: "stream_idle_sec：主循环流式空闲超时（秒，连续这么久没有任何 wire 字节含 ping 帧 → 本轮报错收尾）", type: "number", note: "1–3600；此前主循环不可配，卡住会白挂 max(timeout,10 分钟)" },
     { key: "max_response_bytes", label: "max_response_bytes：单次 LLM 响应总量上限（字节，超限本轮报错终止）", type: "number", note: "1024–4294967296；留空/0 用内置 268435456（256MB）。此前这一路无界——工具输出封顶 32MB、入站请求体封顶 256MB，唯独模型往回吐不设防，上游出 bug 疯狂吐内容会把内存吃光" },
   ]},
   { section: "context", title: "上下文压缩（总 token 超阈 → 压最旧一批为一条总结；总结按滑动窗口保留 N 条）", fields: [
     { key: "max_tokens", label: "max_tokens：总 token 估算超此值触发压缩（token = 字符 ÷ chars_per_token）", type: "number" },
     { key: "keep_recent_chars", label: "keep_recent_chars：压缩时保留的最新原文字符预算（从最新往前累积不超此值）", type: "number" },
-    { key: "hard_trunc_chars", label: "hard_trunc_chars：压缩 3 次重试均无响应 → 硬截断保留的最新字符数", type: "number" },
+    { key: "hard_trunc_chars", label: "hard_trunc_chars：压缩累计 5 次拿不到可提交产物 → 硬截断保留的最新字符数", type: "number" },
     { key: "stream_idle_sec", label: "stream_idle_sec：压缩流空闲超时（秒，无 wire 字节含 ping 帧 → 重试）", type: "number", note: "1–3600" },
     { key: "chars_per_token", label: "chars_per_token：字符→token 估算比例（字符/token，中文≈1.57，英文≈4）", type: "number", step: 0.1 },
     { key: "attachment_tokens", label: "attachment_tokens：一个附件（图片/音频等非文本 part）按多少 token 计（直接按 token 记，0=不计；llama.cpp mtmd 下 1920×1080 原图实际约 2000）", type: "number" },
     { key: "keep_summaries", label: "keep_summaries：上下文里保留几条历史总结（滑动窗口：超过就丢弃最旧一条，不做合并）", type: "number", note: "1–20" },
     { key: "summary_max_chars", label: "summary_max_chars：单条总结正文的硬上限（超出直接截断，并在上下文里提醒模型这条是硬截断的；压缩轮的思考不计入正文）", type: "number", note: "1000–200000" },
     { key: "state_max_files", label: "state_max_files：状态层同时常驻注入的文本文件个数上限（超出去注册就报错，不自动淘汰旧的）", type: "number", note: "1–50" },
-    { key: "state_max_chars", label: "state_max_chars：状态层单个文件的字符上限（超出的文件不注入，上下文里只给一行「超限未纳入」）", type: "number", note: "100–200000；注意 llm.max_tokens × chars_per_token 是窗口字符上限，两个上限的乘积超过它会被 /config 拒绝" },
+    { key: "state_max_chars", label: "state_max_chars：状态层单个文件的字符上限（超出的文件不注入，上下文里只给一行「超限未纳入」）", type: "number", note: "100–200000；注意 context.max_tokens × chars_per_token 是窗口字符上限，两个上限的乘积超过它会被 /config 拒绝" },
+    { key: "send_thinking_back", label: "send_thinking_back：思考回传（回传=历史 assistant 的 reasoning_content 一并送回模型；不回传=思考只在本地留档、不进下一轮载荷。有的后端在长上下文里会把回传的思考复读成循环，那种情况选「不回传」；会话记录与本页始终保留思考）", type: "select", bool: true, options: [{v:"true",l:"回传"},{v:"false",l:"不回传"}] },
   ]},
   { section: "tools", title: "工具", fields: [
     { key: "fg_timeout_sec", label: "fg_timeout_sec：前台执行超时（秒，超时转后台）", type: "number", note: "1–86400" },
     { key: "result_limit", label: "result_limit：工具结果回填上限（字符，超出截断+全文落带时间戳文件）", type: "number" },
     { key: "timeout_sec", label: "timeout_sec：命令总时长上限（秒，超时 SIGKILL 整个命令进程组；转后台不重置此计时器，长驻服务须 setsid+重定向脱离）", type: "number", note: "1–86400" },
+  ]},
+  { section: "search", title: "能力包索引（内置 capabilities 工具；每次调用现扫，改这里下一次调用即生效）", fields: [
+    { key: "roots", label: "roots：扫描根，每行一个绝对路径（根下的 meta.json 目录 = 一条能力包）", type: "textarea", rows: 3, list: true, note: "默认是 <二进制所在树>/capabilities（空壳）。注意：把这里清空保存 = 不扫任何根（工具会直说没有根）；要回到默认根，把 search 这段配置整段删掉。根读不到不会静默：capabilities(check) 会报出来" },
+    { key: "max_words", label: "max_words：一次 capabilities 调用最多几组查询词（超出报错，不丢词）", type: "number", note: "1–20，留空/0 用内置 10" },
+    { key: "top", label: "top：每组词返回前几名（并返回命中总数）", type: "number", note: "1–50，留空/0 用内置 10" },
   ]},
   { section: "doom", title: "死循环保护", fields: [
     { key: "warn_after", label: "warn_after：连续 N 次相同调用后警告（≥2）", type: "number" },
@@ -1426,11 +1476,12 @@ async function loadConfig(opts) {
       ${sec.fields.map((f) => {
         let node = cfg;
         for (const part of sec.section.split(".")) node = node && node[part];
-        const v = node?.[f.key] ?? "";
+        const raw0 = node?.[f.key] ?? "";
+        const v = Array.isArray(raw0) ? raw0.join("\n") : raw0; // 列表项每行一个，读得清也改得动
         const control = f.type === "select"
           ? `<select data-sec="${sec.section}" data-key="${f.key}" data-orig="${esc(v)}"${f.bool ? ' data-bool="1"' : ""}>${(f.options || []).map((o) => `<option value="${esc(o.v)}" ${String(v) === o.v ? "selected" : ""}>${esc(o.l)}</option>`).join("")}</select>`
           : f.type === "textarea"
-            ? `<textarea data-sec="${sec.section}" data-key="${f.key}" data-orig="${esc(v)}" rows="${f.rows ?? 5}" style="width:100%;min-width:320px;font:inherit;vertical-align:top">${esc(v)}</textarea>`
+            ? `<textarea data-sec="${sec.section}" data-key="${f.key}" data-orig="${esc(v)}"${f.list ? ' data-list="1"' : ""} rows="${f.rows ?? 5}" style="width:100%;min-width:320px;font:inherit;vertical-align:top">${esc(v)}</textarea>`
             : `<input data-sec="${sec.section}" data-key="${f.key}" data-orig="${esc(v)}" type="${f.type}" value="${esc(v)}" ${f.type === "number" ? `step="${f.step ?? 1}"` : ""}>`;
         return `<div style="min-width:200px">
           <label class="f">
@@ -1447,9 +1498,13 @@ async function saveConfig() {
   document.querySelectorAll("#cfgBody [data-sec]").forEach((inp) => {
     const isNum = inp.type === "number";
     const isBool = inp.dataset.bool === "1";
-    const cur = isBool ? inp.value === "true" : isNum ? Number(inp.value) : inp.value;
+    const isList = inp.dataset.list === "1"; // 每行一项 → 发数组（空行丢掉，不留空字符串进配置）
+    const cur = isBool ? inp.value === "true"
+      : isNum ? Number(inp.value)
+      : isList ? inp.value.split("\n").map((x) => x.trim()).filter(Boolean)
+      : inp.value;
     const orig = isBool ? inp.dataset.orig === "true" : isNum ? Number(inp.dataset.orig) : inp.dataset.orig;
-    const changed = (isBool || isNum) ? cur !== orig : String(orig) !== cur;
+    const changed = isList ? cur.join("\n") !== String(orig) : (isBool || isNum) ? cur !== orig : String(orig) !== cur;
     if (!changed) return;
     let node = patch;
     for (const part of inp.dataset.sec.split(".")) {
@@ -1464,11 +1519,14 @@ async function saveConfig() {
   }
   try {
     const j = await apiPost("/config", { patch });
-    $("cfgResult").innerHTML = '<span style="color:var(--green)">✔ 已保存并生效</span>';
+    // 落盘失败后端仍返 200（saved:false + save_error）：界面必须分开表态，不能把失败画成成功
+    $("cfgResult").innerHTML = j.saved === false
+      ? `<span style="color:var(--red)">⚠ 已在本次运行生效，但未能写入 config/user.json（${esc(j.save_error || "原因未知")}）——重启后回到旧值</span>`
+      : '<span style="color:var(--green)">✔ 已保存并生效</span>';
     $("cfgResultList").innerHTML =
       (j.applied || []).map((x) => `<div class="ok-line">✓ ${esc(x)}</div>`).join("") +
       (j.restart || []).map((x) => `<div class="rs-line">⚠ ${esc(x)}</div>`).join("");
-    toast("配置已保存" + (j.restart?.length ? "（部分项需重启进程生效）" : "（全部即时生效）"));
+    toast(j.saved === false ? "配置已生效但未落盘：重启后会回到旧值" : "配置已保存" + (j.restart?.length ? "（部分项需重启进程生效）" : "（全部即时生效）"));
     ctxLimit = null; // 上限可能刚被改过，下次重新取
     await loadConfig({ keepResult: true });
     pullHeartbeat(); // 改了开关/间隔 → 倒计时立即反映新值
@@ -1486,7 +1544,6 @@ async function saveConfig() {
   });
   health();
   setInterval(health, 8000);
-  eventsFor(); // 常驻 /events 流（2026-08-31 方案A）：刷新/重开页面后续接
   startHb();   // 心跳倒计时常驻侧栏左下角（2026-10-18）：不按页开关
   startQueuePolling(); // /queue 2s 对齐
   await showBox(); // 页面加载 / 刷新后显示聊天框（含历史）

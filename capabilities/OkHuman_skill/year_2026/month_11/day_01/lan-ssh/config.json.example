@@ -1,0 +1,20 @@
+{
+  "hosts": [
+    "local",
+    "<对端 ssh 别名>"
+  ],
+  "process_pattern": "<匹配本机服务进程的 grep -E 模式，如 okhuman|<后端名>|<辅助服务>>",
+  "port_probe": {
+    "local": [
+      "<要探活的端口…>"
+    ],
+    "<对端 ssh 别名>": [
+      "<对端要探活的端口…>"
+    ]
+  },
+  "credential_file": "<取凭据条目的入口文件绝对路径；脚本只从里面读一条口令，不回显>",
+  "credential_row": "<凭据表里取哪一行的 awk 匹配式；按该行独有的字段写，别写 IP>",
+  "gpu_probe_hosts": [
+    "<不跑 GPU 探测的主机可以省掉；列出有卡的>"
+  ]
+}

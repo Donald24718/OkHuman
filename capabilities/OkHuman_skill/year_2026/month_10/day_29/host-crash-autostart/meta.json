@@ -1,0 +1,7 @@
+{
+ "name": "host-crash-autostart",
+ "summary": "机器故障留证、开机自启、后端服务地图。功能层：`crash-evidence.md`（panic 会丢什么、内存错误哨兵怎么设计才有效、journal/pstore/EDAC 读法、单条 vs 控制器的判读与交叉换槽）；`autostart.md`（数据盘挂载与 203/EXEC、200/CHDIR、209/STDOUT 三种失败码的机理、就绪门、transient 挡单元、cgroup 连坐与孤儿带旧配置）；`service-map.md`（按端口取 pid、先探后端再探实例、装载按页缓存分档、驱动级 checkpoint 腾卡）。本机绑定（盘、单元、现住户、卡表、实测计数）只在同目录 `host.md`，不进 git。",
+ "created": "2026-10-29",
+ "updated_at": "2026-12-26",
+ "keywords": "开机 自启 自启单元 重启后 服务没了 单元 失败 崩溃 故障 留证 内存报错 内存条 可纠正 不可纠正 mce edac cmci storm pstore kdump crashkernel journalctl fstab 挂载 掉盘 数据盘 没挂载 启动失败 空转 自己好了 Restart NRestarts 就绪门 wait-for-paths ExecStartPre TimeoutStartSec Linger transient systemd-run systemd-analyze verify cgroup setsid 连坐 孤儿 带旧配置 服务地图 探活 端口 谁占 卡 腾卡 checkpoint 显存 页缓存 冷读盘 装载时间 现住户 host.md 能力与机器解耦"
+}

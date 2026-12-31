@@ -1,0 +1,8 @@
+{
+  "_说明": "必填键清单（键名以此为准）。值都是占位符：照本机的服务与路径填。机器值一律从本文件来，代码里不写死；缺文件或缺键时代码明确报错退出 4，不静默默认。",
+  "port": "<HTTP 服务端口（源仓默认 8092）>",
+  "host": "<HTTP 服务绑定地址（源仓默认 127.0.0.1）>",
+  "voice": "<默认音色名（Kokoro 音色，请求里 voice 可覆盖；源仓默认 zf_xiaoyi）>",
+  "outdir": "<wav 输出目录（源仓默认 /tmp/tts_http_out）>",
+  "indextts_root": "<本机 index-tts 仓库根绝对路径（clone_say.py 用；也可用环境变量 INDEXTTS_ROOT 覆盖）>"
+}

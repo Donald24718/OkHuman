@@ -1,0 +1,6 @@
+{
+  "name": "alarm",
+  "keywords": "闹钟 闹铃 铃声 叫醒 叫我起床 贪睡 再睡五分钟 定时响铃 停铃 alarm snooze alarm daemon 赛博朋克铃声 sfxgen",
+  "summary": "独立闹钟 daemon：独立进程到点本地响铃（合成音 / 自定义 wav / 本地 TTS），不依赖 LLM；agent 只经 HTTP API 增 / 查 / 改 / 取消 / 贪睡 / 停铃。构建起停与配置 → run.md；设闹钟与端点 → api.md；没响 / 铃声不对 → trouble.md；sfxgen/ 子目录是纯代码赛博朋克铃声生成器。",
+  "updated_at": "2026-12-27"
+}

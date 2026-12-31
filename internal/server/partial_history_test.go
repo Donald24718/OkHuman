@@ -25,10 +25,11 @@ func (cutClient) CompleteStream(_ context.Context, _ []types.Message, _ []types.
 }
 func TestPartialShowsInHistory(t *testing.T) {
 	cfg := config.Default()
+	cfg.Server.AuthToken = testToken
 	cfg.Data.Dir = t.TempDir()
 	a := CreateAgentState(cfg, cutClient{}, "sys", []PromptFileInfo{}, true, "")
 	st := NewAppState(cfg, t.TempDir(), a)
-	srv := httptest.NewServer(New(st, nil))
+	srv := httptest.NewServer(authAs(New(st, nil)))
 	defer srv.Close()
 
 	reply, err := runTurnErr(srv, "问") // 走生产的上行路径，并等这一轮收口

@@ -20,6 +20,7 @@ func TestPromptSaveAtomic(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := config.Default()
+	cfg.Server.AuthToken = testToken
 	cfg.Data.Dir = t.TempDir()
 	a := CreateAgentState(cfg, llm.NewFakeLLM(nil), "sys", []PromptFileInfo{}, true, promptDir)
 	ap := New(NewAppState(cfg, t.TempDir(), a), nil)

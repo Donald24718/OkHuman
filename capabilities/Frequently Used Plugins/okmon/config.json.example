@@ -1,0 +1,25 @@
+{
+  "port": 8496,
+  "services": [
+    {
+      "name": "<服务名>",
+      "label": "<显示名>",
+      "port": "<监听端口（数字，无监听端口则整个键省略）>",
+      "start": "./<相对 workdir 的启动命令>",
+      "workdir": "<服务所在目录>"
+    },
+    {
+      "name": "<无监听端口的服务>",
+      "label": "<显示名>",
+      "match": "<comm 精确名（≤15 字符且不含 / 空格）或 cmdline 模式（慎用）>",
+      "start": "./<相对 workdir 的启动命令>",
+      "workdir": "<服务所在目录>"
+    },
+    {
+      "name": "<纯 CLI 服务>",
+      "label": "<显示名>",
+      "cli": true,
+      "match": "<comm 精确名>"
+    }
+  ]
+}

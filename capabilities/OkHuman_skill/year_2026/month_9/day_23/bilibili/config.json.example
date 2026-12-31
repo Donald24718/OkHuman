@@ -1,0 +1,8 @@
+{
+  "_说明": "本机绑定（实际值写本目录 config.json，config.json 不进 git；本文件只列必填键与填的是哪类东西）。五个键全部必填：scripts/bili_comment.py 读 cookie_file/account_name/account_mid，scripts/bili_upload.py 读 cookie_file/video/cover；缺文件或缺键时脚本明确报错退出（退出 4），不静默默认。",
+  "cookie_file": "<cookie 文件绝对路径（一行 name=value; name2=value2，含 SESSDATA+bili_jct，chmod 600，放 /tmp 用完即删，取法见 env-login.md）>",
+  "account_name": "<B 站账号名（登录核验用它对 nav 的 data.uname）>",
+  "account_mid": "<账号 mid 数字（判断「我回过没有」的默认 up_mid，核验用它对 nav 的 data.mid）>",
+  "video": "<上传件绝对路径（bili_upload.py）>",
+  "cover": "<封面 jpg 绝对路径（bili_upload.py）>"
+}

@@ -54,7 +54,7 @@ func WriteJSONPath(path string, v interface{}) error {
 
 // AtomicWriteFile 原子写（唯一 tmp + rename）：读端永远看到完整文件。
 // tmp 名每次唯一（2026-09-14 审计修：旧固定 .tmp 名在并发 SaveSession 时
-// ——/inject 与在飞 run 各自触发落盘——互相覆盖，rename 失败会把 session.json
+// ——/inject（该端点已删）与在飞 run 各自触发落盘——互相覆盖，rename 失败会把 session.json
 // 留在陈旧内容上，进程恰在此窗口被杀则丢最近消息）
 func AtomicWriteFile(file string, data string) error {
 	dir := filepath.Dir(file)
@@ -227,7 +227,7 @@ func (p *Persistence) SaveSession(snap *Snapshot) error {
 // 唯一形状：{ no, state: { id, summaries:[…], messages:[…] } }。
 // 校验口径：no 必须数字（旧文件里的 seq 等未知键一律忽略）；summaries 若存在必须是数组、每项 content 必须是字符串
 // （任一项形状异常 → 整份拒载，与 validEntry 同口径）；每条消息 role 必须 string，
-// content 必须 string 或数组（/inject 附件消息的 content 是 parts 数组）。
+// content 必须 string 或数组（内部附件消息的 content 是 parts 数组）。
 // 2026-11-05：删掉 TS 版三层形状（raw/t1s/t2）的迁移与单条 summary 的旧字段——
 // 盘上已不存在那种文件，不留不会再被走的代码。旧文件里的 "summary" 字段按未知字段忽略，
 // 结果是"零条摘要"，不报错（下次压缩按新规则从头建）。

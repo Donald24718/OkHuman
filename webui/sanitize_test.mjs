@@ -29,8 +29,9 @@ const evil = [
   '<a href="//evil.example.com/x">协议相对</a>',
   '<img src="\\tahttps://ok/x" onerror=alert(1)>',
   '<math><mi xlink:href="javascript:alert(1)">x</mi></math>',
+  '<img srcset="//evil.example.com/a.png 1x, /b.png 2x">', // srcset 不跑脚本，但会外联
 ];
-const BAD = /(on[a-z]+\s*=|javascript:|vbscript:|<script|<iframe|<svg|<form|<object|<embed|<style|<link|<meta|<math|srcdoc|<input|<button)/i;
+const BAD = /(on[a-z]+\s*=|javascript:|vbscript:|<script|<iframe|<svg|<form|<object|<embed|<style|<link|<meta|<math|srcdoc|<input|<button|srcset="\/\/)/i;
 let fail = 0;
 for (const p of evil) {
   const out = md(p);
@@ -49,5 +50,8 @@ for (const [src, re] of good) {
   const out = md(src);
   if (!re.test(out)) { console.log('  误伤：' + JSON.stringify(src) + '\n        → ' + out); fail++; }
 }
+// 正例：站绝对 / 带协议的候选必须留着——只断"被删"的实现也能通过，这条钉住"保留"。
+const kept = S('<img srcset="/a.png 1x, https://x.test/b.png 2x">');
+if (!/srcset="\/a\.png 1x, https:\/\/x\.test\/b\.png 2x"/.test(kept)) { console.log('  误伤 srcset：' + kept); fail++; }
 console.log(fail ? `FAIL：${fail} 条不通过` : `sanitize 全部通过（${evil.length} 个攻击样本 + ${good.length} 个正常样本）`);
 process.exit(fail ? 1 : 0);

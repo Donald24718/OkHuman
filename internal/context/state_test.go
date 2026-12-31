@@ -131,14 +131,20 @@ func TestStateAddAndRemoveAreAppendOnly(t *testing.T) {
 		t.Fatalf("取消后应追加一条作废声明：%v", got)
 	}
 	sess := m.Session()
-	if len(sess.Messages) != nBefore+1 {
-		t.Fatalf("取消注册应只追加一条，消息数 %d→%d", nBefore, len(sess.Messages))
+	if len(sess.Messages) != nBefore+2 {
+		t.Fatalf("取消注册应只追加一对容器，消息数 %d→%d", nBefore, len(sess.Messages))
 	}
-	if got := types.AsString(sess.Messages[nBefore].Content); !strings.Contains(got, "作废") {
+	if got := types.AsString(sess.Messages[nBefore+1].Content); !strings.Contains(got, "作废") {
 		t.Fatalf("取消注入必须明说旧内容作废：%q", got)
 	}
-	// 历史里那条旧全文还在（压缩前不改写历史）
-	if !strings.Contains(types.AsString(sess.Messages[0].Content), "第一版内容") {
+	// 历史里那条旧全文还在（压缩前不改写历史）——它现在挂在容器对的 tool 半边
+	found := false
+	for _, e := range sess.Messages {
+		if strings.Contains(types.AsString(e.Content), "第一版内容") {
+			found = true
+		}
+	}
+	if !found {
 		t.Fatalf("旧版本被改写了，增量语义不成立")
 	}
 	if len(m.StateList()) != 0 {
@@ -179,8 +185,8 @@ func TestStateSyncChangeDetection(t *testing.T) {
 	if got := m.SyncState(); len(got) != 1 || !strings.HasSuffix(got[0], " updated") {
 		t.Fatalf("没识别出改动：%v", got)
 	}
-	if len(m.Session().Messages) != base+1 {
-		t.Fatalf("一轮改动应只追加一条")
+	if len(m.Session().Messages) != base+2 {
+		t.Fatalf("一轮改动应只追加一对容器（替换声明+新全文都在里面）")
 	}
 	if got := lastMsg(m); !strings.Contains(got, "替换此前") || !strings.Contains(got, "v2 的新全文") {
 		t.Fatalf("增量项不对：%q", got)
@@ -225,8 +231,10 @@ func TestStateSyncChangeDetection(t *testing.T) {
 	}
 }
 
-// 压缩那一刻的两件事：压缩输入里没有状态层；压完按注册表重建一份快照，
-// 位置在全部历史之前，会话里那些增量项不再残留。
+// 压缩那一刻的两件事：待压范围不含状态层（2026-11-29 主人定）；压完按注册表重建一份
+// 快照，位置在全部历史之前，会话里那些增量项不再残留。
+// 2026-12-23 请求形状改成"复用主循环那份"后，快照随前缀出现在请求里（它本来就在每次
+// 主循环请求中，不构成额外成本）—— 要守的因此是范围与指令，不是"请求里没有它"。
 func TestStateExcludedFromCompressAndRefreshedAfter(t *testing.T) {
 	dir := t.TempDir()
 	fake := llm.NewFakeLLM([]llm.FakeStep{{Type: "compress", Text: "压缩出来的总结"}})
@@ -243,17 +251,18 @@ func TestStateExcludedFromCompressAndRefreshedAfter(t *testing.T) {
 		m.AddMessage(&types.RawEntry{Role: "user", Content: "普通消息 " + strings.Repeat("x", 60)})
 	}
 
-	// 压缩请求里不该出现状态层（模型压缩时不看状态内容）
 	var sawCompress bool
 	for _, req := range fake.Requests {
 		if !types.IsCompressRequest(req) {
 			continue
 		}
 		sawCompress = true
-		for _, msg := range req {
-			if strings.Contains(types.AsString(msg.Content), "状态正文AAA") {
-				t.Fatalf("压缩输入里出现了状态层内容")
-			}
+		instr := types.AsString(req[len(req)-1].Content)
+		if strings.Contains(instr, "状态正文AAA") {
+			t.Fatalf("待压范围的锚点里出现了状态项内容：%q", instr)
+		}
+		if !strings.Contains(instr, StateMarker) {
+			t.Fatalf("指令里没排除状态层台账：%q", instr)
 		}
 	}
 	if !sawCompress {
@@ -276,16 +285,16 @@ func TestStateExcludedFromCompressAndRefreshedAfter(t *testing.T) {
 	if n := strings.Count(snap, "状态正文AAA"); n != 1 {
 		t.Fatalf("快照里同一份正文出现 %d 次", n)
 	}
-	// 注入位置：紧跟 system，且在所有历史之前
+	// 注入位置：以 system_notice 容器对在历史之前，且这份正文只出现一次
 	msgs := m.Compose()
-	if len(msgs) < 3 || !strings.HasPrefix(types.AsString(msgs[1].Content), StateMarker) {
-		t.Fatalf("快照没在历史之前（消息数 %d）", len(msgs))
+	i := noticePairIndex(msgs, types.NoticeState)
+	if i < 0 || !strings.Contains(types.AsString(msgs[i+1].Content), "状态正文AAA") {
+		t.Fatalf("快照没以容器对注入，或内容不对（消息数 %d，容器下标 %d）", len(msgs), i)
 	}
-	if !strings.Contains(types.AsString(msgs[1].Content), "状态正文AAA") {
-		t.Fatalf("快照内容不对")
-	}
-	if strings.Contains(types.AsString(msgs[2].Content), "状态正文AAA") {
-		t.Fatalf("总结里不该被塞进状态内容")
+	for _, dup := range append(msgs[:i], msgs[i+2:]...) {
+		if strings.Contains(types.AsString(dup.Content), "状态正文AAA") {
+			t.Fatalf("快照正文在载荷里重复出现（role=%s）：%q", dup.Role, types.AsString(dup.Content)[:60])
+		}
 	}
 }
 
@@ -334,8 +343,8 @@ func TestStateOnlyBatchSkipsLLM(t *testing.T) {
 		}
 	}
 	m.SyncState()
-	if n := len(m.Session().Messages); n != 3 {
-		t.Fatalf("应有三条状态项，实际 %d", n)
+	if n := len(m.Session().Messages); n != 6 { // 三条注入 = 三对容器
+		t.Fatalf("应有三对状态项容器，实际 %d 条", n)
 	}
 	detail, ok := m.CompressNow()
 	if !ok || !strings.Contains(detail, "全是状态层注入项") {
@@ -439,9 +448,9 @@ func TestRestoreKeepsStateLayerWithoutReinjecting(t *testing.T) {
 	if got := m2.SyncState(); len(got) != 0 {
 		t.Fatalf("上下文里已有快照，重启后不该再全文注入一遍：%v", got)
 	}
-	msgs := m2.Compose()
-	if len(msgs) < 2 || !strings.HasPrefix(types.AsString(msgs[1].Content), StateMarker) {
-		t.Fatalf("恢复后快照没插在历史之前")
+	if i := noticePairIndex(m2.Compose(), types.NoticeState); i < 0 ||
+		!strings.HasPrefix(types.AsString(m2.Compose()[i+1].Content), StateMarker) {
+		t.Fatalf("恢复后快照没以 system_notice 容器插在历史之前")
 	}
 	// 文件真变了，还是要照常注入新版
 	if err := os.WriteFile(p, []byte("重启后改了的内容"), 0o644); err != nil {
@@ -469,8 +478,11 @@ func TestStateAddRegistersWithoutAppendingMessage(t *testing.T) {
 		t.Fatalf("注册后清单里必须有它：%+v", got)
 	}
 	m.SyncState()
-	if len(m.Session().Messages) != before+1 {
-		t.Fatalf("SyncState 应注入一条状态项：%d → %d 条", before, len(m.Session().Messages))
+	if len(m.Session().Messages) != before+2 {
+		t.Fatalf("SyncState 应注入一对容器：%d → %d 条", before, len(m.Session().Messages))
+	}
+	if !isStateEntry(m.Session().Messages[before+1]) || m.Session().Messages[before].Role != "assistant" {
+		t.Fatalf("注入的形状应是 assistant→tool 的 system_notice 容器对：%+v", m.Session().Messages[before:])
 	}
 }
 
@@ -590,8 +602,8 @@ func TestCompressCommitRemovesRetainedStateItem(t *testing.T) {
 	m.AddMessage(&types.RawEntry{Role: "user", Content: "正文一，要被压掉的那种"})
 	m.SyncState() // 状态项落在最后 → 它就是保留窗里那一条
 	msgs := m.Session().Messages
-	if len(msgs) != 2 || !strings.HasPrefix(types.AsString(msgs[1].Content), StateMarker) {
-		t.Fatalf("前置条件不对（要一条正文 + 一条落在保留窗里的状态项）：%d 条", len(msgs))
+	if len(msgs) != 3 || !isStateEntry(msgs[2]) {
+		t.Fatalf("前置条件不对（要一条正文 + 一对落在保留窗里的状态项容器）：%d 条", len(msgs))
 	}
 	if _, ok := m.CompressNow(); !ok {
 		t.Fatalf("压缩应成功")
@@ -638,8 +650,8 @@ func TestCompressCountExcludesStateEntries(t *testing.T) {
 	m.AddMessage(&types.RawEntry{Role: "user", Content: "正文一，要被压掉的那种"})
 	m.AddMessage(&types.RawEntry{Role: "user", Content: "正文二，最新那条"})
 	msgs := m.Session().Messages
-	if len(msgs) != 3 || !isStateEntry(msgs[0]) {
-		t.Fatalf("前置条件不对（状态项 + 两条正文，状态项在最前）：%d 条", len(msgs))
+	if len(msgs) != 4 || !isStateEntry(msgs[1]) {
+		t.Fatalf("前置条件不对（一对状态项容器 + 两条正文，容器在最前）：%d 条", len(msgs))
 	}
 	if _, ok := m.CompressNow(); !ok {
 		t.Fatalf("压缩应成功")
@@ -651,4 +663,68 @@ func TestCompressCountExcludesStateEntries(t *testing.T) {
 	if sums[0].Count != 1 {
 		t.Fatalf("待压批里有 1 条状态项 + 1 条正文，Count 应为 1（只数被总结覆盖的），实际 %d", sums[0].Count)
 	}
+}
+
+// 2026-12-21 二轮 D-1：压缩后重建的快照已经带着这一版进上下文，台账必须同步跟上。
+// 不跟的话下一次 SyncState 看到哈希与台账不一致，会把**同一版全文**再注一条增量项——
+// 同一次请求里出现两份全文，两个"以这份为准"互相打架，白烧 token。
+func TestSnapshotSyncsLedgerSoSameVersionIsNotReinjected(t *testing.T) {
+	m := stateMgr(t, llm.NewFakeLLM(nil), 3, 5000)
+	f := writeFile(t, "", "nav.md", "第一版正文\n")
+	if _, err := m.StateAdd(f); err != nil {
+		t.Fatal(err)
+	}
+	m.SyncState() // v1 作为增量项进上下文
+	if err := os.WriteFile(f, []byte("第二版正文换掉了\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	m.mu.Lock()
+	m.refreshStateSnapshotLocked() // 压缩路径就是在持 m.mu 处调它
+	m.mu.Unlock()
+	before := len(m.Session().Messages)
+	m.SyncState() // 这一轮：快照里已有 v2，不该再注一条
+	for _, e := range m.Session().Messages[before:] {
+		if strings.Contains(types.AsString(e.Content), "第二版正文") {
+			t.Fatalf("快照已含这一版，SyncState 又注了一条：%q", types.AsString(e.Content))
+		}
+	}
+}
+
+// 三轮 R3-1：超上限/读不到的提醒只该出现一次。快照自己就写着"未纳入本快照 / 读不到"，
+// 所以快照重建时那两条分支必须留哨兵——只清台账会让提醒按压缩次数反复进上下文。
+func TestOversizeNoticeIsNotRepeatedAfterSnapshot(t *testing.T) {
+	m := stateMgr(t, llm.NewFakeLLM(nil), 3, 100)
+	f := writeFile(t, "", "nav.md", "短正文\n")
+	if _, err := m.StateAdd(f); err != nil {
+		t.Fatal(err)
+	}
+	m.SyncState()
+	if err := os.WriteFile(f, []byte(strings.Repeat("超", 200)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if n := countStateNotes(m.SyncState(), "oversize"); n != 1 {
+		t.Fatalf("第一次超上限应提醒一次，实得 %d", n)
+	}
+	if n := countStateNotes(m.SyncState(), "oversize"); n != 0 {
+		t.Fatalf("第二次不该再提醒，实得 %d", n)
+	}
+	m.mu.Lock()
+	m.refreshStateSnapshotLocked()
+	m.mu.Unlock()
+	if n := countStateNotes(m.SyncState(), "oversize"); n != 0 {
+		t.Fatalf("快照重建后又重复刷同一条提醒：%d 条", n)
+	}
+	if !strings.Contains(m.Session().StateSnapshot, "未纳入本快照") {
+		t.Errorf("快照里本该自带这条说明（信息不能丢）：%q", m.Session().StateSnapshot)
+	}
+}
+
+func countStateNotes(notes []string, what string) int {
+	n := 0
+	for _, x := range notes {
+		if strings.Contains(x, what) {
+			n++
+		}
+	}
+	return n
 }

@@ -14,9 +14,9 @@ import (
 
 // DefaultSystemPrompt 内置默认提示词（prompts 目录缺失时的兜底）
 var DefaultSystemPrompt = strings.Join([]string{
-	"你是 OkHuman 的 agent。你只有一个元工具 bash：一切外部操作（执行命令、文件读写改、搜索、抓被截断的 log 全文）都靠它。",
+	"你是 OkHuman 的 agent。你有四个内置元工具：bash（执行命令、文件读写改、搜索、抓被截断的 log 全文）、state（把导航文档注册进上下文）、view_image（看图）、capabilities（查本机的能力包：已有的插件与技能怎么用最省）。",
 	"规则：",
-	"1. 需要外部信息或执行操作时用 bash，能用命令解决的不要凭空编造。",
+	"1. 需要外部信息或执行操作时先用 capabilities 查有没有现成做法，没有再用 bash；能用命令解决的不要凭空编造。",
 	"2. 工具结果超长被截断时，截断处会给出完整结果落盘的文件路径，用 bash 的 cat / grep / tail 自己去看。",
 	"3. 前台等待 30 秒未完成自动转后台（收到通知后继续干活，命令结果由下一次 run 搭车带回来）；单条命令最长活 600 秒，超时整个进程组被杀。",
 	"4. 起长驻服务必须离开本工具的进程组，否则被 600 秒超时连带杀掉：默认 systemd-run --user --unit=<唯一名> --collect --property=StandardOutput=append:<日志> <启动命令>（活得过本进程重启）；无 user manager 才退回 (setsid <启动命令> < /dev/null > <日志> 2>&1 &) 三件套。",
@@ -125,20 +125,29 @@ func LoadPromptDir(dir string) *Loaded {
 		return &Loaded{Prompt: DefaultSystemPrompt, Fallback: true}
 	}
 	var mdFiles []string
+	var unreadable []string
 	for _, e := range entries {
-		if e.Type().IsRegular() && strings.HasSuffix(strings.ToLower(e.Name()), ".md") {
-			mdFiles = append(mdFiles, e.Name())
+		if !strings.HasSuffix(strings.ToLower(e.Name()), ".md") {
+			continue
 		}
+		if !e.Type().IsRegular() {
+			// 符号链接的 .md：跟到目标再判（2026-12-30 审计：旧式只认 regular，
+			// 软链来的提示词被静默跳过——文件明明在目录里却不见了）
+			if st, err := os.Stat(filepath.Join(dir, e.Name())); err != nil || !st.Mode().IsRegular() {
+				unreadable = append(unreadable, e.Name())
+				continue
+			}
+		}
+		mdFiles = append(mdFiles, e.Name())
 	}
 	sort.SliceStable(mdFiles, func(i, j int) bool {
 		return NaturalCompare(mdFiles[i], mdFiles[j]) < 0
 	})
 	if len(mdFiles) == 0 {
-		return &Loaded{Prompt: DefaultSystemPrompt, Fallback: true}
+		return &Loaded{Prompt: DefaultSystemPrompt, Fallback: true, Unreadable: unreadable}
 	}
 	files := make([]File, 0, len(mdFiles))
 	chunks := make([]string, 0, len(mdFiles))
-	var unreadable []string
 	for _, name := range mdFiles {
 		data, err := os.ReadFile(filepath.Join(dir, name))
 		if err != nil {

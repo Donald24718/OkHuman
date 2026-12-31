@@ -54,10 +54,10 @@ func TestSummaryHardTruncate(t *testing.T) {
 	if !strings.Contains(e.Content, "硬截断") {
 		t.Fatalf("正文里没有截断提醒：%q", e.Content)
 	}
-	inj := ComposeMessages(sess, "sys")
+	inj := ComposeMessages(sess, "sys", true)
 	var joined string
 	for _, msg := range inj {
-		if msg.Role == "user" {
+		if msg.Role == "tool" && strings.HasPrefix(types.AsString(msg.Content), SummaryMarker) {
 			joined += types.AsString(msg.Content) + "\n"
 		}
 	}

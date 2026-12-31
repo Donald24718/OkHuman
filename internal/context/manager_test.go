@@ -13,7 +13,7 @@ import (
 	"okhuman/internal/types"
 )
 
-// 审计 H2 回归（2026-09-14）：/inject 与在飞 run 并发 AddMessage 时，
+// 审计 H2 回归（2026-09-14）：/inject（该端点已删）与在飞 run 并发 AddMessage 时，
 // 压缩必须串行（changeMu），session 不得出现撕裂/错切。
 // 极小 max_tokens → 每条 AddMessage 都触发压缩；10 路并发后：
 // seq 恰好 +10（每条消息都入账）、消息数 ≥1（keep=1 保底）、无 panic。
@@ -61,7 +61,7 @@ func TestContextStatsSummaries(t *testing.T) {
 		{Content: "第一条总结 abcdef", CreatedAt: 1, OrigChars: 22},
 		{Content: "第二条 中文", CreatedAt: 2, OrigChars: 500, Truncated: true},
 	}}
-	st := ContextStatsOf(with, 2, 500, 5, 30000)
+	st := ContextStatsOf(with, 2, 500, true, 5, 30000)
 	if st.SummaryCount != 2 {
 		t.Fatalf("SummaryCount 应为 2，实得 %d", st.SummaryCount)
 	}
@@ -81,7 +81,7 @@ func TestContextStatsSummaries(t *testing.T) {
 	if st.SummaryTokens == 0 || st.TotalTokens != st.MsgTokens+st.SummaryTokens {
 		t.Fatalf("token 统计不一致：%+v", st)
 	}
-	st2 := ContextStatsOf(&types.SessionState{}, 2, 500, 5, 30000)
+	st2 := ContextStatsOf(&types.SessionState{}, 2, 500, true, 5, 30000)
 	if st2.SummaryCount != 0 || st2.SummaryTokens != 0 || st2.SummaryChars != 0 {
 		t.Fatalf("无摘要时应全 0：%+v", st2)
 	}
@@ -130,10 +130,10 @@ func TestSummaryFilePairing(t *testing.T) {
 		t.Fatalf("文件名会话号未用 SetSessionNo 的值（应 ctx-4-…）：%s", recPath)
 	}
 	// 注入的消息里必须带两条指针 + 表头（模型能自己去找原文）
-	inj := ComposeMessages(sess, "sys")
+	inj := ComposeMessages(sess, "sys", true)
 	var joined string
 	for _, msg := range inj {
-		if msg.Role == "user" {
+		if msg.Role == "tool" && strings.HasPrefix(types.AsString(msg.Content), SummaryMarker) {
 			joined += types.AsString(msg.Content) + "\n"
 		}
 	}
@@ -204,27 +204,27 @@ func TestAttachmentTokensAccounting(t *testing.T) {
 	two := types.RawEntry{Role: "user", Content: []types.ContentPart{types.TextPart("abcd"), img, types.RefPart("r1")}}
 
 	// cpl=2、附件 500 token：文本 "abcd"=4 字符=2 token，附件正好 500 token
-	if got := EstimateMessageTokens(one, NewEst(2, 500)); got != 502 {
+	if got := EstimateMessageTokens(one, NewEst(2, 500, true)); got != 502 {
 		t.Fatalf("附件 500 token 时单图消息应为 502，实得 %d", got)
 	}
-	if got := EstimateMessageTokens(two, NewEst(2, 500)); got != 1002 {
+	if got := EstimateMessageTokens(two, NewEst(2, 500, true)); got != 1002 {
 		t.Fatalf("两个附件应为 2+2×500=1002，实得 %d", got)
 	}
 	// 配 0 → 附件不计（合法值，不回填默认）
-	if got := EstimateMessageTokens(one, NewEst(2, 0)); got != 2 {
+	if got := EstimateMessageTokens(one, NewEst(2, 0, true)); got != 2 {
 		t.Fatalf("attachment_tokens=0 时应只剩文本 2 token，实得 %d", got)
 	}
 	// 换 cpl 不改变"按 token 记"的语义：附件仍是 500 token
-	if got := EstimateMessageTokens(one, NewEst(4, 500)); got != 501 {
+	if got := EstimateMessageTokens(one, NewEst(4, 500, true)); got != 501 {
 		t.Fatalf("cpl=4 时附件仍应计 500 token（文本 1 token），实得 %d", got)
 	}
 	// 字符预算口径（keep_recent_chars / hard_trunc_chars）也要看见附件：
 	// 500 token × cpl 2 = 1000 字符 + 文本 4 字符
-	if got := messageChars(one, NewEst(2, 500)); got != 1004 {
+	if got := messageChars(one, NewEst(2, 500, true)); got != 1004 {
 		t.Fatalf("messageChars 应为 1004，实得 %d", got)
 	}
 	// 负数按 0 处理，不出现负字符
-	if got := messageChars(one, NewEst(2, -7)); got != 4 {
+	if got := messageChars(one, NewEst(2, -7, true)); got != 4 {
 		t.Fatalf("负 attachment_tokens 应按 0 处理，实得 %d", got)
 	}
 }

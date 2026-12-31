@@ -12,14 +12,16 @@ import (
 
 	"okhuman/internal/config"
 	"okhuman/internal/llm"
+	"okhuman/internal/types"
 )
 
 // TestHTTPEndToEnd（2026-09-14 审计修配套冒烟）：FakeLLM 驱动全链路——
 // /enqueue（队列 drain）→ /status → /config POST（COW 热更）→ /config GET（新值）
-// → /inject（侧车）→ /enqueue（resolve 注入）→ /reset（会话 2，三件套原子换入）
+// → 内部附件登记（侧车）→ /enqueue（resolve 注入）→ /reset（会话 2，三件套原子换入）
 // → /history（空）→ /enqueue（新会话续跑）。-race 下抓 COW/reset/队列路径的竞态。
 func TestHTTPEndToEnd(t *testing.T) {
 	cfg := config.Default()
+	cfg.Server.AuthToken = testToken
 	cfg.Data.Dir = t.TempDir()
 	fake := llm.NewFakeLLM([]llm.FakeStep{
 		{Type: "text", Text: "回复一"},
@@ -29,7 +31,7 @@ func TestHTTPEndToEnd(t *testing.T) {
 	a := CreateAgentState(cfg, fake, "sys", []PromptFileInfo{}, true, "")
 	st := NewAppState(cfg, t.TempDir(), a)
 	ap := New(st, nil)
-	srv := httptest.NewServer(ap)
+	srv := httptest.NewServer(authAs(ap))
 	defer srv.Close()
 
 	do := func(method, path string, body interface{}, out interface{}) int {
@@ -87,18 +89,14 @@ func TestHTTPEndToEnd(t *testing.T) {
 		t.Fatalf("effective.tools.result_limit=%v want 999999（COW 热更未生效）", toolsSec["result_limit"])
 	}
 
-	// 5. /inject：侧车落盘 + inject_ref 入会话
-	var injResp map[string]interface{}
+	// 5. 外部 /inject 已取消；内部登记仍用于验证 resolver
 	if code := do(http.MethodPost, "/inject", map[string]interface{}{
 		"content": []interface{}{map[string]interface{}{"type": "text", "text": "附件内容"}},
-		"note":    "测试附件",
-	}, &injResp); code != 200 {
-		t.Fatalf("/inject code=%d body=%v", code, injResp)
+	}, nil); code != http.StatusNotFound {
+		t.Fatalf("/inject 应返回 404，实际 %d", code)
 	}
-	injID, _ := injResp["id"].(string)
-	if injID == "" {
-		t.Fatalf("/inject 无 id: %v", injResp)
-	}
+	injectForTest(t, ap, []types.ContentPart{types.TextPart("附件内容")}, "测试附件")
+
 	var att map[string]interface{}
 	do(http.MethodGet, "/attachments", nil, &att)
 	if injects, _ := att["injects"].([]interface{}); len(injects) != 1 {
@@ -161,11 +159,12 @@ func TestHistoryTruncatedDuringRunningRound(t *testing.T) {
 	})
 	fake.ChunkDelayMS = 15
 	cfg := config.Default()
+	cfg.Server.AuthToken = testToken
 	cfg.Data.Dir = t.TempDir()
 	a := CreateAgentState(cfg, fake, "sys", []PromptFileInfo{}, true, "")
 	st := NewAppState(cfg, t.TempDir(), a)
 	ap := New(st, nil)
-	srv := httptest.NewServer(ap)
+	srv := httptest.NewServer(authAs(ap))
 	defer srv.Close()
 
 	getHistory := func() int {

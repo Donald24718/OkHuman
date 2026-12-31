@@ -1,0 +1,26 @@
+name: test
+
+# 每次 push / PR：核心编译 + vet + 全量测试；能力包跑它自己的三条机械判据。
+# 两件事分开跑：能力包是文档与小程序，不参与核心模块编译（各有自己的 go.mod）。
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  core:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go vet ./...
+      - run: go test ./...
+
+  capabilities:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # 退出码：0 干净 / 1 有违规 / 2 没有可扫条目（"没扫到"不等于"干净"），所以非 0 就该红
+      - run: bash capabilities/tools/cap-check.sh

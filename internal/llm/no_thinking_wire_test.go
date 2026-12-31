@@ -1,8 +1,7 @@
-// 压缩轮的"不带思考"必须在线上成立。这个引擎只认 chat_template_kwargs 里的
-// enable_thinking（serve/qwen4_dialect.py 的 template_kwargs 把它规范化后交给
-// chat_template.jinja；serve/frontend.py 的注释写明这是 vLLM/llama.cpp 的约定）。
-// 键名拼错、或者多带一个 reasoning_effort 把它顶掉，都是"以为关了其实没关"，
-// 只能在请求体这一层看见。
+// 任何轮都不该带 chat_template_kwargs。这个引擎只认它里面的 enable_thinking
+// （serve/qwen4_dialect.py 的 template_kwargs 规范化后交给 chat_template.jinja），
+// 所以"偷偷关了思考"只能在这一层看见。2026-12-23 压缩轮不再关思考，
+// 原本钉"压缩轮带 enable_thinking=false"的用例随之删掉；这条是剩下的那一半。
 package llm
 
 import (
@@ -27,30 +26,7 @@ func captureSrv(t *testing.T, got *map[string]interface{}) *httptest.Server {
 	}))
 }
 
-func TestNoThinkingRequestOnTheWire(t *testing.T) {
-	var got map[string]interface{}
-	srv := captureSrv(t, &got)
-	defer srv.Close()
-	c := NewOpenAiClient(ClientConfig{BaseURL: srv.URL, Model: "m"})
-	msgs := []types.Message{{Role: "system", Content: "s"}, {Role: "user", Content: "u"}}
-	if _, err := c.CompleteStreamNoThinking(context.Background(), msgs, nil, 5000); err != nil {
-		t.Fatal(err)
-	}
-	kt, ok := got["chat_template_kwargs"].(map[string]interface{})
-	if !ok {
-		t.Fatalf("请求里没有 chat_template_kwargs：%v", got)
-	}
-	if kt["enable_thinking"] != false {
-		t.Errorf("enable_thinking 必须是 false，实际 %v", kt["enable_thinking"])
-	}
-	for _, bad := range []string{"tools", "tool_choice", "reasoning_effort"} {
-		if _, ok := got[bad]; ok {
-			t.Errorf("压缩轮请求不该带 %s（带了就给了模型可模仿的工具形状，或与关思考冲突）", bad)
-		}
-	}
-}
-
-// 对照：普通调用不受影响，默认照常思考。
+// 普通调用不带任何 chat_template_kwargs（含工具声明照常带）。
 func TestOrdinaryStreamDoesNotDisableThinking(t *testing.T) {
 	var got map[string]interface{}
 	srv := captureSrv(t, &got)

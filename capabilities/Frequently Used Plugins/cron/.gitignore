@@ -1,0 +1,3 @@
+# 编译产物（go build 可再生，2026-11-12 起不入库）
+/okhuman-cron
+# data/、config.json、*.log、*.bak* 由根 .gitignore 覆盖

@@ -1,0 +1,15 @@
+{
+  "_说明": "本机绑定（config.json 不进 git）。代码读取面：xusectl.go 的 rec 子命令读下面 dir…max_run_s 共 10 键（缺文件/缺键→明确报错退出 4，不静默用代码默认）；nxguard.sh 读 sudo_password（env NX_SUDO_PASSWORD 可覆盖）。xusectl 键是二进制位置，由 agent 读（代码不读自己的位置），usage.md 的 XU 与别的条目引用它。",
+  "dir": "/tmp/computer-use",
+  "keep_calls": 15,
+  "fps": 12,
+  "cell_ratio": 0.125,
+  "cell_min_px": 128,
+  "cell_max_px": 512,
+  "min_px_changed": 1,
+  "analyze_width": 720,
+  "idle_stop_s": 20,
+  "max_run_s": 900,
+  "sudo_password": "<NoMachine sudo 口令（本机值见 credentials 条目 host.md 账户清单「本机登录 / sudo」行）>",
+  "xusectl": "<本条目 xusectl 二进制的本机绝对路径>"
+}

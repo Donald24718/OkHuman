@@ -1,0 +1,10 @@
+{
+  "server": { "host": "127.0.0.1", "port": 8601 },
+  "tick_ms": 1000,
+  "catchup_max": 3,
+  "data_dir": "./data",
+  "data_root": "<数据目录根：okhuman-<端口> 的父目录（不是 okhuman-<端口> 目录本身）；env OKHUMAN_DATA_ROOT 优先，未设即不猜>",
+  "instances": [
+    { "id": "<实例 id>", "url": "http://127.0.0.1:<实例端口>" }
+  ]
+}

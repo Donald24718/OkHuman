@@ -1,6 +1,4 @@
-// CompressNow 的返回值必须与真实结果一致（2026-11-13 四方审计：小影 R2、小黑 #11）。
-// 旧实现无条件 return true + "已提交压缩…新增 1 条总结"，模型报错/空输出时
-// 会话一点没变，webui 却弹"已压缩"。
+// CompressNow 的返回值必须与真实结果一致。
 package context
 
 import (
@@ -17,19 +15,27 @@ import (
 )
 
 // stubCompressClient 按脚本逐次应答（text="" 即没有正文），并数出被调了几次。
-// 计数器是必要的：新判据下"报错/空闲超时/空正文"是同一件事，必须能证明**真的重试满
-// 3 次**才硬截断，而不是只试一次就放弃。
+// 计数器是必要的：废产物有几种成因（报错/空闲超时/空正文/只调工具），必须能证明
+// **真的重试满 5 次**才硬截断，而不是只试一次就放弃。
 type stubCompressClient struct {
-	err       error
-	texts     []string // 第 n 次调用返回第 n 条；耗尽后重复最后一条
-	reasoning string   // 非空则每次响应都带这段"思考"
-	calls     int
+	err         error
+	texts       []string // 第 n 次调用返回第 n 条；耗尽后重复最后一条
+	toolsByCall []string // 第 n 次只回一个这个名字的工具调用、不给正文（判废用例用）
+	reasoning   string   // 非空则每次响应都带这段"思考"
+	calls       int
 }
 
 func (c *stubCompressClient) CompleteStream(context.Context, []types.Message, []types.ToolSpec, func(types.Delta), int) (*types.Response, error) {
 	c.calls++
 	if c.err != nil {
 		return nil, c.err
+	}
+	name := ""
+	if c.calls-1 < len(c.toolsByCall) {
+		name = c.toolsByCall[c.calls-1]
+	}
+	if name != "" { // 这一轮只调了工具、没有正文：压缩侧必须判废
+		return &types.Response{ToolCalls: []types.ToolCall{{ID: "call_x", Function: types.Function{Name: name}}}}, nil
 	}
 	text := ""
 	if len(c.texts) > 0 {
@@ -59,10 +65,10 @@ func compressFixture(t *testing.T, client llm.LlmClient) *Manager {
 	return m
 }
 
-// 2026-12-13 新契约：判据只有"有没有正文"。没有正文就重试，**共 3 次**；
-// 3 次都没有 → 硬截断（会话被改短 + 一条带存档指针的占位，不谎称生成了总结）。
-// 旧契约是"空输出不动会话，下一轮再试"，已随这条改掉。
-func TestCompressNowRetriesThreeTimesThenHardTruncates(t *testing.T) {
+// 契约（2026-12-23 主人定两条判据）：没有正文，或这一轮输出的是工具调用 → 丢掉重试，
+// **共 5 次**；5 次都不行 → 硬截断（会话被改短 + 一条带存档指针的占位，不谎称生成了总结）。
+// 更早的契约是"空输出不动会话，下一轮再试"；2026-12-13 改成 3 次，本次改成 5 次。
+func TestCompressNowRetriesFiveTimesThenHardTruncates(t *testing.T) {
 	dir := t.TempDir()
 	client := &stubCompressClient{}
 	m := NewManager(client, Cfg{
@@ -77,8 +83,8 @@ func TestCompressNowRetriesThreeTimesThenHardTruncates(t *testing.T) {
 	if !ok {
 		t.Errorf("硬截断确实改了会话，应回 true：%s", detail)
 	}
-	if client.calls != 3 {
-		t.Errorf("必须重试满 3 次才降级，实际调了 %d 次", client.calls)
+	if client.calls != 5 {
+		t.Errorf("必须重试满 5 次才降级，实际调了 %d 次", client.calls)
 	}
 	if strings.Contains(detail, "新增 1 条总结") || strings.Contains(detail, "已提交压缩") {
 		t.Errorf("没有生成总结，文案却这么写：%s", detail)
@@ -93,13 +99,13 @@ func TestCompressNowRetriesThreeTimesThenHardTruncates(t *testing.T) {
 	if len(sums) != 1 || !strings.Contains(sums[0].Content, "完整会话原文已存档") {
 		t.Fatalf("降级必须留下带存档指针的占位，实际 %d 条：%+v", len(sums), sums)
 	}
-	// 埋点：三次尝试各一行 no_text，外加一行 hard_truncate —— 降级率要能直接数出来，
+	// 埋点：五次尝试各一行 no_text，外加一行 hard_truncate —— 降级率要能直接数出来，
 	// 不该靠"数第三条 no_text"反推（2026-12-13 小和 L-6）。
 	lines := traceLines(t, dir)
-	if len(lines) != 4 {
-		t.Fatalf("埋点应是 3×no_text + 1×hard_truncate，实际 %d 行：%v", len(lines), lines)
+	if len(lines) != 6 {
+		t.Fatalf("埋点应是 5×no_text + 1×hard_truncate，实际 %d 行：%v", len(lines), lines)
 	}
-	want := []string{"no_text", "no_text", "no_text", "hard_truncate"}
+	want := []string{"no_text", "no_text", "no_text", "no_text", "no_text", "hard_truncate"}
 	for i, l := range lines {
 		if !strings.Contains(l, fmt.Sprintf(`"outcome":"%s"`, want[i])) || !strings.Contains(l, `"attempt":`) {
 			t.Errorf("第 %d 行埋点不对：期望 outcome=%s，实际 %s", i+1, want[i], l)
@@ -107,10 +113,10 @@ func TestCompressNowRetriesThreeTimesThenHardTruncates(t *testing.T) {
 	}
 }
 
-// 前两次空、第三次出正文 → 必须提交总结（重试不是摆设），埋点里两次失败一次成功。
-func TestCompressNowSucceedsOnThirdAttempt(t *testing.T) {
+// 前几次空、第四次出正文 → 必须提交总结（重试不是摆设），埋点里三次失败一次成功。
+func TestCompressNowSucceedsOnFourthAttempt(t *testing.T) {
 	dir := t.TempDir()
-	client := &stubCompressClient{texts: []string{"", "", "第三次出的正文"}}
+	client := &stubCompressClient{texts: []string{"", "", "", "第四次出的正文"}}
 	m := NewManager(client, Cfg{
 		MaxTokens: 100000, KeepRecentChars: 200, HardTruncChars: 200,
 		CharsPerToken: 1, KeepSummaries: 5, SummaryMaxChars: 30000,
@@ -119,18 +125,18 @@ func TestCompressNowSucceedsOnThirdAttempt(t *testing.T) {
 		m.AddMessage(&types.RawEntry{Role: "user", Content: strings.Repeat("记录内容", 60)})
 	}
 	if _, ok := m.CompressNow(); !ok {
-		t.Fatalf("第三次出正文，压缩应成功")
+		t.Fatalf("第四次出正文，压缩应成功")
 	}
-	if client.calls != 3 {
-		t.Errorf("应是第 3 次成，调用数 %d", client.calls)
+	if client.calls != 4 {
+		t.Errorf("应是第 4 次成，调用数 %d", client.calls)
 	}
 	sums := m.Session().Summaries
-	if len(sums) != 1 || !strings.Contains(sums[0].Content, "第三次出的正文") {
+	if len(sums) != 1 || !strings.Contains(sums[0].Content, "第四次出的正文") {
 		t.Fatalf("总结没提交：%+v", sums)
 	}
 	lines := traceLines(t, dir)
-	if len(lines) != 3 || !strings.Contains(lines[2], "\"outcome\":\"ok\"") || !strings.Contains(lines[2], "\"attempt\":3") {
-		t.Fatalf("埋点应是两条失败 + 第 3 次成功：%v", lines)
+	if len(lines) != 4 || !strings.Contains(lines[3], "\"outcome\":\"ok\"") || !strings.Contains(lines[3], "\"attempt\":4") {
+		t.Fatalf("埋点应是三条失败 + 第 4 次成功：%v", lines)
 	}
 }
 
@@ -150,7 +156,7 @@ func traceLines(t *testing.T, dir string) []string {
 	return out
 }
 
-// 三次空闲超时 → 硬截断：会话确实变了（ok=true），但文案不能声称新增了总结。
+// 五次空闲超时 → 硬截断：会话确实变了（ok=true），但文案不能声称新增了总结。
 
 func newPlainManager(dir string, client llm.LlmClient) *Manager {
 	return NewManager(client, Cfg{
@@ -224,28 +230,41 @@ func TestCompressNowTransportErrorLeavesSessionAlone(t *testing.T) {
 		if !strings.Contains(l, `"outcome":"transport"`) || !strings.Contains(l, "connection refused") {
 			t.Errorf("埋点要记出传输错误与原因：%s", l)
 		}
-		if strings.Contains(l, "thinking_off") {
-			t.Errorf("请求都失败了，没有响应可记 thinking_off：%s", l)
+		if strings.Contains(l, "tool_calls") {
+			t.Errorf("请求都失败了，没有响应可记 tool_calls：%s", l)
 		}
 	}
 }
 
-// 客户端不支持关思考（没实现 NoThinkStreamer）时，埋点必须记 false ——
-// 记 true 就是"以为关了其实没关"，这正是小K 的 M8（他变异这条时全绿）。
-func TestCompressTraceRecordsThinkingOffFalseWithoutSupport(t *testing.T) {
+// 结构化 tool_calls 与正文开头的工具调用写法都判废重试。
+func TestCompressToolCallOutputIsDiscardedAndRetried(t *testing.T) {
 	dir := t.TempDir()
-	client := &stubCompressClient{texts: []string{"不支持关思考也出了正文"}}
+	client := &stubCompressClient{
+		texts:       []string{"第二次给的正经总结"},
+		toolsByCall: []string{"bash"}, // 第一次只调工具
+	}
 	m := newPlainManager(dir, client)
 	addNoise(m, 8)
 	if _, ok := m.CompressNow(); !ok {
-		t.Fatalf("应当压缩成功")
+		t.Fatal("第二次给了正文，压缩应当成功")
 	}
-	lines := traceLines(t, dir)
-	if len(lines) != 1 {
-		t.Fatalf("一次成功应有一行埋点：%v", lines)
+	if client.calls != 2 {
+		t.Errorf("第一次判废后应重试一次，实际调了 %d 次", client.calls)
 	}
-	if !strings.Contains(lines[0], `"outcome":"ok"`) || !strings.Contains(lines[0], `"thinking_off":false`) {
-		t.Errorf("这个客户端不支持关思考，埋点不能记 true：%s", lines[0])
+	// 这条夹具的会话里本来没有 assistant 条目；出现了就是废产物被入账了
+	for _, e := range m.Session().Messages {
+		if e.Role == "assistant" {
+			t.Errorf("废产物留在了会话里：%+v", e)
+		}
+	}
+	sums := m.Session().Summaries
+	if len(sums) != 1 || !strings.Contains(sums[0].Content, "第二次给的正经总结") {
+		t.Fatalf("摘要窗里该只有第二次的正文，实际 %+v", sums)
+	}
+	rows := traceLines(t, dir)
+	if len(rows) != 2 || !strings.Contains(rows[0], `"outcome":"tool_call"`) ||
+		!strings.Contains(rows[0], "bash") || !strings.Contains(rows[1], `"outcome":"ok"`) {
+		t.Fatalf("埋点应是一条 tool_call（带工具名）+ 一条 ok：%v", rows)
 	}
 }
 
@@ -274,8 +293,8 @@ func TestCompressNowNoRoomChangesNothing(t *testing.T) {
 		t.Errorf("文案应说清是裁无可裁：%s", detail)
 	}
 	lines := traceLines(t, dir)
-	if len(lines) != 3 {
-		t.Fatalf("三次无正文都要记：%d 行", len(lines))
+	if len(lines) != 5 {
+		t.Fatalf("五次废产物都要记：%d 行", len(lines))
 	}
 	for _, l := range lines {
 		if strings.Contains(l, "hard_truncate") {
@@ -337,7 +356,7 @@ func TestCompressNowPersistsSession(t *testing.T) {
 
 // 硬截断同样改了会话（旧原文被移出，只剩存档指针），也要落盘。
 func TestHardTruncatePersistsSession(t *testing.T) {
-	client := &stubCompressClient{} // 永不给正文 → 3 次后硬截断
+	client := &stubCompressClient{} // 永不给正文 → 5 次后硬截断
 	m := compressFixture(t, client)
 	before := len(m.Session().Messages)
 	var got []*types.SessionState
@@ -353,13 +372,11 @@ func TestHardTruncatePersistsSession(t *testing.T) {
 	}
 }
 
-// TestCompressReasoningIsNeverTheSummary：判据只认正文，且思考永远不进总结。
-// 模型把过程写在思考里、正文是一句普通文字（不是 JSON、也不长得像工具调用）→ 必须
-// 一次就成，不许按格式怀疑它（2026-12-13 主人把"认出工具调用文本"那条判据删掉了；
-// 小影 的审计锁的就是这半条）。
+// TestCompressReasoningIsNeverTheSummary：思考永远不进总结，普通正文即使提到标记也有效。
+// 只判废空正文、结构化工具调用和正文开头的工具调用写法。
 func TestCompressReasoningIsNeverTheSummary(t *testing.T) {
 	client := &stubCompressClient{
-		texts:     []string{"时间线：先跑了 ALPHA，再跑了 BRAVO。"},
+		texts:     []string{"时间线：先跑了 ALPHA，再跑了 BRAVO；正文提到 <tool_call> 不算调用。"},
 		reasoning: "先想想这段要压什么……（这段绝不能出现在总结正文里）",
 	}
 	m := compressFixture(t, client)
@@ -378,5 +395,8 @@ func TestCompressReasoningIsNeverTheSummary(t *testing.T) {
 	}
 	if strings.Contains(sums[0].Content, "先想想") {
 		t.Fatalf("思考混进了总结正文：%q", sums[0].Content)
+	}
+	if kind, _ := badCompressOutput(&CompressResult{Text: "<tool_call>bash"}); kind != "tool_call" {
+		t.Errorf("leading tool-call text was accepted: %s", kind)
 	}
 }

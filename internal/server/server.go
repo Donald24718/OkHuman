@@ -4,11 +4,11 @@
 //	GET  /health /status /queue /history /attachments
 //	GET  /events (SSE 常驻广播) /prompts /prompts/file /config
 //	GET  / /favicon.ico /marked.min.js (WebUI 静态)
-//	POST /enqueue /inject /reset /stop
+//	POST /enqueue /reset /stop
 //	POST /prompts/file /prompts/reload /config
 //
 // 单实例模型（§11）：一个进程 = 一个 agent；事件广播集 + 消息队列 +
-// 活动 drain + 轮次缓冲集中在 AppState，上行入口（/enqueue /inject）
+// 活动 drain + 轮次缓冲集中在 AppState，上行入口（/enqueue）
 // 共享同一 drain（splice 队列不并发）。
 //
 // 文件划分（2026-11-12 拆分，纯搬动、不改逻辑）：本文件只留路由与安全边界；
@@ -18,12 +18,12 @@
 package server
 
 import (
+	"bytes"
+	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -37,6 +37,8 @@ import (
 	"okhuman/internal/config"
 	ctxmgr "okhuman/internal/context"
 	"okhuman/internal/inject"
+	"okhuman/internal/tools"
+	"okhuman/webui"
 )
 
 // noisyCounter 单个高频端点的计数与上次汇总时刻。
@@ -45,19 +47,6 @@ type noisyCounter struct {
 	loggedAt int64     // 上次打汇总时的 count
 	lastLog  time.Time // 上次打汇总的时刻
 }
-
-// writeOriginOK 写请求的来源校验：0 表示放行，否则返回状态码与理由。
-//
-// 为什么要（2026-10-19）：API 没有任何鉴权，监听 127.0.0.1 时唯一的屏障是浏览器
-// 同源策略——而那道屏障对"简单请求"不设防：POST + Content-Type: text/plain 不触发
-// preflight，任何网页上的 JS 都能把 /enqueue、/config、/reset、/inject 打到
-// http://127.0.0.1:8451，服务器照样执行（响应读不到，副作用已经发生）。本机 agent
-// 有 bash 能力，于是"主人打开了一个恶意网页"可以直接变成"实例被人下指令"。
-// DNS rebinding 还能把 Host 变成 evil.example 指到本机。
-//
-// 规则：Host 必须是本机地址（挡住 rebinding）；带 Origin 的请求必须来自本机同源
-// （挡住跨站页面）。curl / 脚本 / 本机插件不带 Origin，照常放行——不改变任何
-// 现有本机调用方的用法。
 
 func (noFlusher) Flush() {}
 
@@ -83,19 +72,16 @@ func (ap *App) handleReset(w http.ResponseWriter, r *http.Request) {
 		// 重置前先把旧会话全文落盘（2026-10-18 用户定）：下面整体换掉 Manager，
 		// 旧会话原文除压缩存档外就无处可寻了。放在换入之前 → 文件名带的还是旧会话号。
 		recordPath, recordedMsgs, recordErr = a.CM().DumpSessionRecord("重置会话")
-		// 收件目录随会话清空。删除失败必须看得见，而且这时**不能**把 InjectSeq 归零：
-		// 新附件会从 inj-1 重新编号，盖住残留的旧侧车（与当年"重启后附件编号复用"同形态）。
-		// 2026-11-13 四方审计 #16。
+		// 收件目录随会话清空，删除失败必须看得见；成功也**不**归零 InjectSeq：序号跨 reset
+		// 单调，迟到的清理才不会删掉新会话同号侧车（2026-11-13 四方审计 #16 与 2026-12-24
+		// 五方复审同一口径）。启动时仍会抬到磁盘最大序号。
 		injErr = os.RemoveAll(ap.injectDirOf())
 		a.SessionNo.Add(1)
 		ap.state.mu.Lock()
 		ap.state.MessageQueue = nil // 未发消息随会话清除（2026-08-31）
 		ap.state.Injects = nil      // 上下文注入附件随会话清除（2026-09-11）
-		if injErr == nil {
-			ap.state.InjectSeq = 0 // 只有收件目录真被清空才重新从 1 编号
-		}
-		ap.state.RoundBuf = nil // 轮次事件缓冲随会话清除（重放不再带旧轮）
-		ap.state.RunSeq = 0     // 会话内轮次计数随会话清除（新会话从 1 重新计）
+		ap.state.RoundBuf = nil     // 轮次事件缓冲随会话清除（重放不再带旧轮）
+		ap.state.RunSeq = 0         // 会话内轮次计数随会话清除（新会话从 1 重新计）
 		ap.state.mu.Unlock()
 		a.logMu.Lock()
 		a.CompressLog = nil
@@ -106,16 +92,13 @@ func (ap *App) handleReset(w http.ResponseWriter, r *http.Request) {
 			res.ClearCache("")
 		}
 		ap.reconfigureResolver()
-		// 重建三件套并整体原子换入（2026-09-14 审计修：/inject 等不持运行锁的
+		// 重建三件套并整体原子换入（2026-09-14 审计修：附件登记等不持运行锁的
 		// 路径经 CM()/Agent()/BG() 访问器取当前运行时，换入后自动指向新会话）
 		a.llmMu.Lock()
 		client := a.LLM
 		a.llmMu.Unlock()
-		a.promptMu.Lock()
-		sp := a.SystemPrompt
-		a.promptMu.Unlock()
-		newCM := makeCm(a)
-		a.rt.Store(&agentRuntime{CM: newCM, Agent: agent.New(client, sp, newCM), BG: background.NewOrchestrator()})
+		newCM := makeCm(a) // 它自己按 promptMu 读系统提示词；这里不必再取一份
+		a.rt.Store(&agentRuntime{CM: newCM, Agent: agent.New(client, newCM), BG: background.NewOrchestrator()})
 		if ap.hooks != nil && ap.hooks.OnSessionRebuilt != nil {
 			ap.hooks.OnSessionRebuilt(a)
 		}
@@ -150,6 +133,7 @@ func (ap *App) handleReset(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// Hooks /reset 重建会话后回调（重挂落盘监听）；配置页保存后回调（入口落盘 config/user.json 用）
 type Hooks struct {
 	OnSessionRebuilt func(a *AgentState)
 	OnConfigSaved    func(patch map[string]interface{}) error // 返回 error = 内存已生效但落盘失败
@@ -177,19 +161,18 @@ func (ap *App) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]interface{}{
 		"ok":      true,
 		"session": int(a.SessionNo.Load()),
-		"context": ctxmgr.ContextStatsOf(sess, cfg.Context.CharsPerToken, cfg.Context.AttachmentTokens, cfg.Context.KeepSummaries, cfg.Context.SummaryMaxChars),
+		"context": ctxmgr.ContextStatsOf(sess, cfg.Context.CharsPerToken, cfg.Context.AttachmentTokens, cfg.Context.SendThinkingBack, cfg.Context.KeepSummaries, cfg.Context.SummaryMaxChars),
 		"llm":     cfg.LLM.BaseURL,
 	})
 }
 
 // ---------- 工具函数 ----------
 
-// safeName 提示词文件名合法性（防穿越）
 var safeNameRe = regexp.MustCompile(`^[\w.\-]+$`)
 
 // ---------- 运行时配置热更新（WebUI 配置页，2026-08-29，2026-09-09 单实例化） ----------
 
-var hotSections = []string{"llm", "context", "tools", "doom", "heartbeat"}
+var hotSections = []string{"llm", "context", "tools", "search", "doom", "heartbeat"}
 
 func (ap *App) handleConfigGet(w http.ResponseWriter, r *http.Request) {
 	cfg := ap.state.Agent.Cfg() // COW 读：不可变对象，直接序列化
@@ -198,6 +181,12 @@ func (ap *App) handleConfigGet(w http.ResponseWriter, r *http.Request) {
 	_ = json.Unmarshal(buf, &global)
 	restart := make([]string, 0, len(restartSections))
 	for _, s := range restartSections {
+		if s == "server" {
+			// server 段是混合生效面（2026-12-30）：auth_token 即时，host/port 要重启——
+			// 整段标「需重启」会把换令牌也说成不生效，与 applyConfigPatch 的口径保持一致。
+			restart = append(restart, "server.host/port（改后需重启进程；server.auth_token 即时生效）")
+			continue
+		}
 		restart = append(restart, fmt.Sprintf("%s（改后需重启进程）", s))
 	}
 	// global 是本 handler 刚 Unmarshal 出来的、没人共享 → 直接加键。原来调 mergeMaps
@@ -217,9 +206,9 @@ type App struct {
 	state    *AppState
 	hooks    *Hooks
 	resolver atomic.Pointer[inject.Resolver] // /strip-injects 清缓存（读）与 /reset 重建（写）并发时原子安全（2026-09-14 审计修）
+	// dispatch = "METHOD /path" → handler，由 routeTable 编出来（New 里建一次，之后只读）。
+	dispatch map[string]http.HandlerFunc
 }
-
-// New 构建单实例应用。
 
 // New 构建单实例应用。
 func New(state *AppState, hooks *Hooks) *App {
@@ -227,6 +216,11 @@ func New(state *AppState, hooks *Hooks) *App {
 	// 上下文注入（2026-09-11）：组装请求时把 inject_ref 解析成真实 parts
 	// 载入回退（2026-09-13）：侧车载入失败 → 移除附件 + 报错文字存根回传 LLM
 	ap.reconfigureResolver()
+	// 看图元工具接到本实例的侧车登记（2026-12-20；与内部附件生命周期共用 registerInject）
+	wireImageView(ap)
+	// 路由分派与"本实例自己有哪些接口"的自述同源（见 buildDispatch）：注入放在这里，
+	// 两者必然同一份，不存在"跑着 A 却自述 B"的运行路径。
+	ap.dispatch = ap.buildDispatch()
 	return ap
 }
 
@@ -242,14 +236,12 @@ func New(state *AppState, hooks *Hooks) *App {
 // 的连接在日志里完全不存在（实测 QQ 桥明明连着，/events 却是 0 条，只能靠 ss 确认）。
 func (ap *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Path
-	// 写操作的来源守卫（2026-10-19）：见 writeOriginOK。GET 不拦——没有 CORS 头时
-	// 跨源脚本读不到响应体，而副作用全在写端点上。
-	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		if code, why := ap.writeOriginOK(r); code != 0 {
-			ap.state.logf("[http] %s %s → %d 拒绝（来源不可信）：%s", r.Method, path, code, why)
-			writeJSON(w, code, map[string]interface{}{"error": why})
-			return
-		}
+	// 数据端点一律要令牌（见 authOK）；/health 不例外，它只回"在"。唯一的例外是页面
+	// 渲染本身要发出去的那几个 GET —— 浏览器对它们带不上自定义头（webuiOpenPaths）。
+	if code, why := ap.authOK(r); code != 0 {
+		ap.state.logf("[http] %s %s → %d 拒绝（鉴权）：%s", r.Method, path, code, why)
+		writeJSON(w, code, map[string]interface{}{"error": why})
+		return
 	}
 	if path == "/events" {
 		ap.state.logf("[http] %s %s → 连接建立", r.Method, path)
@@ -268,8 +260,6 @@ func (ap *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	ap.state.logf("[http] %s %s → %d (%dms)", r.Method, path, rec.status, time.Since(start).Milliseconds())
 }
-
-// route 路由本体（与 TS 端点全集一一对应）
 
 // broadcastEvent 广播一条事件给所有 SSE 订阅者（/events 常驻通道）。
 // 每个订阅者独立隔离——某个慢客户端写失败不影响其他订阅者。
@@ -316,9 +306,6 @@ const eventPollTick = 200 * time.Millisecond
 // 且空转成本可忽略（一次配置读 + 两次原子读）。
 const heartbeatTickMS = 30000
 
-// heartbeatDue 触发判定（纯函数，可测）：开关关或正在 run → 不触发；
-// 距上次 run 结束 ≥ interval → 触发。interval <=0 退回默认值。
-
 // logf 落盘日志（Log 未注入时静默，不 panic）
 func (st *AppState) logf(format string, args ...interface{}) {
 	if st.Log == nil {
@@ -327,6 +314,8 @@ func (st *AppState) logf(format string, args ...interface{}) {
 	st.Log(fmt.Sprintf(format, args...))
 }
 
+// maxBodyBytes 请求体上限（2026-09-14 审计修：旧实现无上限，恶意/失控客户端
+// 可灌 GB 级 JSON 撑爆内存；256MB 已远大于任何正常请求）
 const maxBodyBytes = 256 << 20
 
 // noisyGetPaths 高频轮询的只读端点：WebUI / QQ 桥 / 语音每秒甚至每 200ms 打一次，
@@ -345,12 +334,13 @@ var noisyGetPaths = map[string]bool{
 // 靠的是逐条记的写操作与非 2xx，不是这些汇总行。
 const noisyLogWindow = time.Hour
 
-// noisyCounter 单个高频端点的计数与上次汇总时刻。
-
 // numChecks 数值段基础校验（与 TS 表一致）
-// 时间类配置统一以**秒**为单位（2026-10-18；旧 *_ms 键在 POST /config 入口自动
-// 换算，见 config.NormalizeTimeUnits）。上限是防"把毫秒数值填进秒键"——旧
-// timeout_ms=300000 若被当成秒就是 3.5 天，必须挡在门外。
+// 时间类配置统一以**秒**为单位。上限是防"把毫秒数值填进秒键"——timeout_sec=300000
+// 就是 3.5 天，必须挡在门外；旧 *_ms 别名已取消，发过来就是未知键。
+// knownList 当前可提交的段（写进 400 文案，不再手写枚举——2026-12-21 二轮：加 search 时
+// 那份手写清单差点没跟上）
+func knownList() []string { return append(append([]string{}, hotSections...), restartSections...) }
+
 var numChecks = map[string]func(interface{}) bool{
 	"port":               func(v interface{}) bool { n, ok := v.(float64); return ok && n > 0 && n < 65536 },
 	"timeout_sec":        func(v interface{}) bool { n, ok := v.(float64); return ok && n > 0 && n <= 86400 }, // ≤24h（秒）
@@ -375,8 +365,21 @@ var numChecks = map[string]func(interface{}) bool{
 	"state_max_files": func(v interface{}) bool { n, ok := v.(float64); return ok && n >= 1 && n <= 50 },
 	"state_max_chars": func(v interface{}) bool { n, ok := v.(float64); return ok && n >= 100 && n <= 200000 },
 	"result_limit":    func(v interface{}) bool { n, ok := v.(float64); return ok && n > 1000 },
-	"fg_timeout_sec":  func(v interface{}) bool { n, ok := v.(float64); return ok && n > 0 && n <= 86400 }, // ≤24h（秒）
-	"warn_after":      func(v interface{}) bool { n, ok := v.(float64); return ok && n >= 2 },
+	// search.max_words / search.top（capabilities 的组词数上限与每词返回条数）：越界值会被
+	// normalizeSearch 夹到内置上限，那就是"文件写 999、GET /config 说 999、行为是 10"三处
+	// 漂移。判据同 keep_summaries：直接拒绝，不接受后再偷偷改写。0 = 用内置默认（WebUI 的
+	// note 就是这么写的）。上限直接取 tools 的常量，不抄字面量——字面量已经在 webui 的 note
+	// 里成了第二份，改常量时必然不同步（2026-12-21 三轮）。
+	"max_words": func(v interface{}) bool {
+		n, ok := v.(float64)
+		return ok && n >= 0 && n <= float64(tools.MaxSearchMaxWords)
+	},
+	"top": func(v interface{}) bool {
+		n, ok := v.(float64)
+		return ok && n >= 0 && n <= float64(tools.MaxSearchTop)
+	},
+	"fg_timeout_sec": func(v interface{}) bool { n, ok := v.(float64); return ok && n > 0 && n <= 86400 }, // ≤24h（秒）
+	"warn_after":     func(v interface{}) bool { n, ok := v.(float64); return ok && n >= 2 },
 	// interval_min：0/负 → 每 30s 巡检都会触发（等于把 agent 变成自循环）；上限
 	// 1440 分钟（24h）防手滑写成天级。
 	"interval_min": func(v interface{}) bool { n, ok := v.(float64); return ok && n >= 1 && n <= 1440 },
@@ -401,65 +404,80 @@ func (ap *App) reconfigureResolver() {
 	ctxmgr.ConfigureInjectResolver(res)
 }
 
-// route 路由本体（与 TS 端点全集一一对应）
-func (ap *App) route(w http.ResponseWriter, r *http.Request) {
-	path := r.URL.Path
-	switch {
-	case r.Method == http.MethodGet && path == "/health":
-		ap.handleHealth(w, r)
-	case r.Method == http.MethodGet && path == "/status":
-		ap.handleStatus(w, r)
-	case r.Method == http.MethodGet && path == "/queue":
-		ap.handleQueue(w, r)
-	case r.Method == http.MethodGet && path == "/history":
-		ap.handleHistory(w, r)
-	case r.Method == http.MethodPost && path == "/enqueue":
-		ap.handleEnqueue(w, r)
-	case r.Method == http.MethodGet && path == "/events":
-		ap.handleEvents(w, r)
-	case r.Method == http.MethodGet && path == "/events/poll":
-		ap.handleEventsPoll(w, r)
-	case r.Method == http.MethodPost && path == "/inject":
-		ap.handleInject(w, r)
-	case r.Method == http.MethodGet && path == "/state":
-		ap.handleStateList(w, r)
-	case r.Method == http.MethodPost && path == "/state/add":
-		ap.handleStateAdd(w, r)
-	case r.Method == http.MethodPost && path == "/state/remove":
-		ap.handleStateRemove(w, r)
-	case r.Method == http.MethodPost && path == "/strip-injects":
-		ap.handleStripInjects(w, r)
-	case r.Method == http.MethodGet && path == "/attachments":
-		ap.handleAttachments(w, r)
-	case r.Method == http.MethodPost && path == "/compress":
-		ap.handleCompressNow(w, r)
-	case r.Method == http.MethodPost && path == "/reset":
-		ap.handleReset(w, r)
-	case r.Method == http.MethodPost && path == "/stop":
-		ap.handleStop(w, r)
-	case r.Method == http.MethodGet && path == "/prompts":
-		ap.handlePrompts(w, r)
-	case r.Method == http.MethodGet && path == "/prompts/file":
-		ap.handlePromptsFileGet(w, r)
-	case r.Method == http.MethodPost && path == "/prompts/file":
-		ap.handlePromptsFilePost(w, r)
-	case r.Method == http.MethodPost && path == "/prompts/reload":
-		ap.handlePromptsReload(w, r)
-	case r.Method == http.MethodGet && path == "/config":
-		ap.handleConfigGet(w, r)
-	case r.Method == http.MethodPost && path == "/config":
-		ap.handleConfigPost(w, r)
-	case r.Method == http.MethodGet && path == "/favicon.ico":
-		ap.handleFavicon(w, r)
-	case r.Method == http.MethodGet && path == "/":
-		ap.handleIndex(w, r)
-	case r.Method == http.MethodGet && path == "/marked.min.js":
-		ap.handleWebuiAsset(w, r, "marked.min.js")
-	case r.Method == http.MethodGet && path == "/sanitize.js":
-		ap.handleWebuiAsset(w, r, "sanitize.js")
-	default:
-		http.NotFound(w, r)
+// apiRoute 一条对外接口：分派用的 handler 与自述用的元信息放在一起。
+//
+// 这是**唯一**一份接口清单：分派照它，capabilities(self=true) 也读它（见 tools.SetAPIDesc）。
+// 加一条接口 = 只在 routeTable 加一行，自述自动多一条——不存在第二份要同步的拷贝
+// （2026-12-31 主人定的做法；动机：清洗过的运行目录里只剩二进制，agent 连 grep 源码都做不到）。
+type apiRoute struct {
+	meta    tools.APIRoute
+	handler http.HandlerFunc
+}
+
+// routeTable 路由全集（与 TS 端点全集一一对应）。
+//
+// Summary 只写"干什么"，不写字段/参数/端口/数字：那些以实际返回为准，写进自述就会漂。
+// Auth 与 Mutates 故意不在这里手写——由 buildDispatch 从 webuiOpenPaths 和 method 推出来，
+// 免得哪天鉴权门改了而清单还说着旧规则。
+func (ap *App) routeTable() []apiRoute {
+	return []apiRoute{
+		{tools.APIRoute{Method: http.MethodGet, Path: "/health", Summary: "在不在；会话与压缩概况"}, ap.handleHealth},
+		{tools.APIRoute{Method: http.MethodGet, Path: "/status", Summary: "运行时概况：在飞的轮、上下文占用、各计数器"}, ap.handleStatus},
+		{tools.APIRoute{Method: http.MethodGet, Path: "/queue", Summary: "排队中的消息与是否在跑"}, ap.handleQueue},
+		{tools.APIRoute{Method: http.MethodGet, Path: "/history", Summary: "历史消息（含中断/截断/压缩的标记）"}, ap.handleHistory},
+		{tools.APIRoute{Method: http.MethodPost, Path: "/enqueue", Summary: "投一条消息进队列"}, ap.handleEnqueue},
+		{tools.APIRoute{Method: http.MethodGet, Path: "/events", Summary: "SSE 长连接：本轮事件流"}, ap.handleEvents},
+		{tools.APIRoute{Method: http.MethodGet, Path: "/events/poll", Summary: "轮询取事件批次（SSE 连不上时的替代）"}, ap.handleEventsPoll},
+		{tools.APIRoute{Method: http.MethodGet, Path: "/state", Summary: "状态层在册文件与上限"}, ap.handleStateList},
+		{tools.APIRoute{Method: http.MethodPost, Path: "/strip-injects", Summary: "剥离附件注入的内容"}, ap.handleStripInjects},
+		{tools.APIRoute{Method: http.MethodGet, Path: "/attachments", Summary: "当前登记的附件"}, ap.handleAttachments},
+		{tools.APIRoute{Method: http.MethodPost, Path: "/compress", Summary: "立即压缩；在跑时 409"}, ap.handleCompressNow},
+		{tools.APIRoute{Method: http.MethodPost, Path: "/hard-truncate", Summary: "直接丢弃旧消息；在跑时 409"}, ap.handleHardTruncateNow},
+		{tools.APIRoute{Method: http.MethodPost, Path: "/reset", Summary: "起新会话（先中断在飞轮）"}, ap.handleReset},
+		{tools.APIRoute{Method: http.MethodPost, Path: "/stop", Summary: "中断当前一轮"}, ap.handleStop},
+		{tools.APIRoute{Method: http.MethodGet, Path: "/prompts", Summary: "提示词文件清单"}, ap.handlePrompts},
+		{tools.APIRoute{Method: http.MethodGet, Path: "/prompts/file", Summary: "读一个提示词文件"}, ap.handlePromptsFileGet},
+		{tools.APIRoute{Method: http.MethodPost, Path: "/prompts/file", Summary: "写一个提示词文件"}, ap.handlePromptsFilePost},
+		{tools.APIRoute{Method: http.MethodPost, Path: "/prompts/reload", Summary: "重读提示词目录"}, ap.handlePromptsReload},
+		{tools.APIRoute{Method: http.MethodGet, Path: "/config", Summary: "全部生效配置（合并后的值）"}, ap.handleConfigGet},
+		{tools.APIRoute{Method: http.MethodPost, Path: "/config", Summary: "改配置；越界值被拒，不兜默认"}, ap.handleConfigPost},
+		{tools.APIRoute{Method: http.MethodGet, Path: "/favicon.ico", Summary: "页面图标（内联 SVG，无文件）"}, ap.handleFavicon},
+		{tools.APIRoute{Method: http.MethodGet, Path: "/", Summary: "页面本身（已嵌进二进制）"}, ap.handleIndex},
+		{tools.APIRoute{Method: http.MethodGet, Path: "/marked.min.js", Summary: "页面用的 markdown 渲染（本地，不走 CDN）"}, func(w http.ResponseWriter, r *http.Request) { ap.handleWebuiAsset(w, r, "marked.min.js") }},
+		{tools.APIRoute{Method: http.MethodGet, Path: "/sanitize.js", Summary: "页面用的净化库（本地）"}, func(w http.ResponseWriter, r *http.Request) { ap.handleWebuiAsset(w, r, "sanitize.js") }},
 	}
+}
+
+// buildDispatch 把 routeTable 编成查表，并把同一份元信息注入 tools 供 self=true 自述。
+//
+// 重复的 (method,path) 直接 panic：旧 switch 会让第一条静默盖掉第二条，那种错法在运行期
+// 查不出来。空 summary 不在这里挡——那种形状由 TestRouteTableShape 报，一个事实只留一处强制。
+func (ap *App) buildDispatch() map[string]http.HandlerFunc {
+	tbl := ap.routeTable()
+	m := make(map[string]http.HandlerFunc, len(tbl))
+	metas := make([]tools.APIRoute, 0, len(tbl))
+	for i := range tbl {
+		r := tbl[i]
+		r.meta.Auth = !webuiOpenPaths[r.meta.Path]
+		r.meta.Mutates = r.meta.Method != http.MethodGet
+		key := r.meta.Method + " " + r.meta.Path
+		if _, dup := m[key]; dup {
+			panic("routeTable 重复：" + key)
+		}
+		m[key] = r.handler
+		metas = append(metas, r.meta)
+	}
+	tools.SetAPIDesc(metas)
+	return m
+}
+
+// route 按表分派；表里没有就是 404（与旧 switch 的 default 一致）。
+func (ap *App) route(w http.ResponseWriter, r *http.Request) {
+	if h, ok := ap.dispatch[r.Method+" "+r.URL.Path]; ok {
+		h(w, r)
+		return
+	}
+	http.NotFound(w, r)
 }
 
 // ---------- 只读端点 ----------
@@ -483,20 +501,39 @@ var typeChecks = map[string]struct {
 }{
 	"enabled": {func(v interface{}) bool { _, ok := v.(bool); return ok }, "布尔 true/false"},
 	"prompt":  {func(v interface{}) bool { _, ok := v.(string); return ok }, "字符串"},
+	// send_thinking_back 写成 "false"（字符串）会被 applyMap 丢掉该键、落回 Default() 的 true——
+	// 正是 typeChecks 要挡的"接受但改错"。
+	"send_thinking_back": {func(v interface{}) bool { _, ok := v.(bool); return ok }, "布尔 true/false"},
+	// search.roots：类型错会被 applyMap 丢掉该键、静默回落默认根，只有 stderr 一行警告——
+	// 与"接受后再偷偷改写"同类（配置里写字符串，生效的是**默认根**——applyMap 以 Default()
+	// 为底，类型错只丢这一个键），所以当场拒绝。
+	"roots": {func(v interface{}) bool {
+		l, ok := v.([]interface{})
+		if !ok {
+			return false
+		}
+		for _, x := range l {
+			if _, ok := x.(string); !ok {
+				return false
+			}
+		}
+		return true
+	}, "字符串数组（每行一个绝对路径）"},
 }
 
-// webui 静态脚本（2026-09-09 marked；2026-10-19 加 sanitize）：本地化随 webui/ 部署，
-// 不依赖 CDN；文件缺失时返回 404（前端 md() 会回退纯文本，页面不崩）。
+// webui 静态脚本（2026-09-09 marked；2026-10-19 加 sanitize；2026-12-31 改为嵌入二进制）：
+// 本地化，不依赖 CDN。404 只在构建漏了嵌（新增资源没进 //go:embed）时出现，
+// 前端 md() 会回退纯文本，页面不崩。
 func (ap *App) handleWebuiAsset(w http.ResponseWriter, r *http.Request, name string) {
 	// name 是代码里的常量（不是请求参数），不存在穿越；safeName 再挡一道以防将来改成动态
 	if !safeName(name) {
 		http.NotFound(w, r)
 		return
 	}
-	data, err := os.ReadFile(filepath.Join(ap.state.Root, "webui", name))
+	data, err := webui.FS.ReadFile(name)
 	if err != nil {
 		w.WriteHeader(404)
-		_, _ = io.WriteString(w, name+" 未部署")
+		_, _ = io.WriteString(w, name+" 未嵌入（构建漏了 //go:embed）")
 		return
 	}
 	w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
@@ -506,29 +543,43 @@ func (ap *App) handleWebuiAsset(w http.ResponseWriter, r *http.Request, name str
 
 // ---------- 工具函数 ----------
 
-// safeName 提示词文件名合法性（防穿越）
+// authOK API 访问校验（2026-12-24，主人定：Host 白名单换成 token，不留双通道）：
+// 所有端点都要 `Authorization: Bearer <server.auth_token>`，恒定时间比较。
+//
+// 为什么这比原来的 Host/Origin 两道更强，而不只是换个写法：原来只拦写请求，GET 完全
+// 不设防——任意网页用轮询/SSE 就能读走本机活动；而跨站脚本发不出带 Authorization 的
+// 请求（自定义头要先过 preflight，我们不发 CORS 头就过不了）。
+// 没有 TLS：token 在局域网明文跑，它把"能连上就能调"变成"知道令牌才能调"，不是加密。
+// webuiOpenPaths：浏览器渲染页面本身要发出去的 GET —— 页面、图标、页面加载的两个 JS。
+// 浏览器对导航/子资源请求不会带自定义头，所以它们要不了令牌；发的是代码，不含会话内容。
+// 数据端点一个都不在这里（含 /health）。新增 WebUI 静态资源要同时加这里：
+// TestWebuiPathsStayOpen 会扫真页里的 src/href 引用，逐个要求无头可达，
+// 漏登记就在对应那条上红（图片类同样是 401，只是页面上不报错）。
+var webuiOpenPaths = map[string]bool{
+	"/":              true, // 页面本身：令牌由服务端注入页面，再由页面带给数据端点
+	"/favicon.ico":   true,
+	"/marked.min.js": true,
+	"/sanitize.js":   true,
+}
 
-func (ap *App) writeOriginOK(r *http.Request) (int, string) {
-	allowed := map[string]bool{"127.0.0.1": true, "localhost": true, "::1": true, "": true}
-	if h := ap.state.Agent.Cfg().Server.Host; h != "" {
-		allowed[h] = true
+func (ap *App) authOK(r *http.Request) (int, string) {
+	// 例外见 webuiOpenPaths：页面和它要加载的静态资源要能无头取到（浏览器对导航与子资源
+	// 请求带不上自定义头）。第三方页面偷不走页面里的令牌：全仓不发 CORS 头，跨源既读不到
+	// 响应正文、也发不出带 Authorization 的请求（preflight 就过不了）。
+	// 除此之外一律要令牌，包括 /health。
+	if r.Method == http.MethodGet && webuiOpenPaths[r.URL.Path] {
+		return 0, ""
 	}
-	name := r.Host
-	if h, _, err := net.SplitHostPort(r.Host); err == nil {
-		name = h
+	want := ap.state.Agent.Cfg().Server.AuthToken
+	if want == "" {
+		return 500, "server.auth_token 未配置（启动时应已生成并写入 config/user.json）"
 	}
-	name = strings.Trim(name, "[]")
-	if !allowed[name] {
-		return 403, fmt.Sprintf("Host %q 不是本机地址（疑似 DNS rebinding 或端口转发）", r.Host)
+	got := strings.TrimSpace(r.Header.Get("Authorization"))
+	if !strings.HasPrefix(got, "Bearer ") {
+		return 401, "缺少 Authorization: Bearer <server.auth_token>"
 	}
-	if o := strings.TrimSpace(r.Header.Get("Origin")); o != "" {
-		u, err := url.Parse(o)
-		if err != nil {
-			return 403, fmt.Sprintf("Origin %q 无法解析", o)
-		}
-		if !allowed[strings.Trim(u.Hostname(), "[]")] {
-			return 403, fmt.Sprintf("Origin %q 不是本机同源（浏览器跨站写请求）", o)
-		}
+	if subtle.ConstantTimeCompare([]byte(strings.TrimSpace(got[len("Bearer "):])), []byte(want)) != 1 {
+		return 401, "令牌不对"
 	}
 	return 0, ""
 }
@@ -550,13 +601,10 @@ func (ap *App) handleConfigPost(w http.ResponseWriter, r *http.Request) {
 	}
 	for k := range patch {
 		if !known[k] {
-			writeJSON(w, 400, map[string]interface{}{"error": fmt.Sprintf("未知配置段：%s（允许：llm / context / tools / doom / heartbeat / server / data / system_prompt）", k)})
+			writeJSON(w, 400, map[string]interface{}{"error": fmt.Sprintf("未知配置段：%s（允许：%s）", k, strings.Join(knownList(), " / "))})
 			return
 		}
 	}
-	// 旧 *_ms 键 → 新 *_sec 键（向上取整）：旧 webui / 旧脚本发旧键不会静默落回默认值。
-	// 换算发生在校验与落盘之前 → 落盘的永远是新键。
-	unitNotes := config.NormalizeTimeUnits(patch)
 	// 数值段基础校验
 	for section, secVal := range patch {
 		sec, ok := secVal.(map[string]interface{})
@@ -585,6 +633,14 @@ func (ap *App) handleConfigPost(w http.ResponseWriter, r *http.Request) {
 				writeJSON(w, 400, map[string]interface{}{"error": fmt.Sprintf("%s.%s 数值非法：%s", section, k, string(vb))})
 				return
 			}
+			if section == "server" && k == "auth_token" {
+				// 空令牌是单程门：运行时清空后所有请求 500，且改不回来（只能改文件重启）。
+				s2, ok2 := v.(string)
+				if !ok2 || s2 == "" {
+					writeJSON(w, 400, map[string]interface{}{"error": "server.auth_token 需为非空字符串；清空会让本实例所有请求 500"})
+					return
+				}
+			}
 			if section == "llm" && k == "base_url" {
 				s, ok2 := v.(string)
 				if !ok2 || !strings.HasPrefix(s, "http") {
@@ -597,13 +653,6 @@ func (ap *App) handleConfigPost(w http.ResponseWriter, r *http.Request) {
 					writeJSON(w, 400, map[string]interface{}{"error": fmt.Sprintf("llm.%s 需为字符串", k)})
 					return
 				}
-			}
-			// compress_thinking 已删（2026-09-08）：从补丁里剔除（不落盘不生效）——
-			// 比 400 更宽容，旧客户端/旧 webui 发此键不报错；sec 与 patch[section]
-			// 同一引用，delete 后深合并也不会带上它
-			if section == "context" && k == "compress_thinking" {
-				delete(sec, k)
-				continue
 			}
 		}
 	}
@@ -634,7 +683,7 @@ func (ap *App) handleConfigPost(w http.ResponseWriter, r *http.Request) {
 		ap.state.logf("[config] 全局配置已保存并即时生效（落盘 config/user.json）：%s", strings.Join(keys, ", "))
 	}
 	resp := map[string]interface{}{"ok": true, "scope": "global", "saved": saved,
-		"applied": rl.Applied, "restart": rl.Restart, "unit_notes": unitNotes}
+		"applied": rl.Applied, "restart": rl.Restart}
 	if !saved {
 		resp["save_error"] = saveErr
 		resp["warning"] = "配置已在本次运行生效，但未能写入 config/user.json —— 重启后会回到旧值（原因见 save_error）"
@@ -643,12 +692,17 @@ func (ap *App) handleConfigPost(w http.ResponseWriter, r *http.Request) {
 }
 
 func (ap *App) handleIndex(w http.ResponseWriter, r *http.Request) {
-	data, err := os.ReadFile(filepath.Join(ap.state.Root, "webui", "index.html"))
+	data, err := webui.FS.ReadFile("index.html")
 	if err != nil {
 		w.WriteHeader(503)
-		_, _ = io.WriteString(w, "OkHuman WebUI 未部署（缺 webui/index.html）")
+		_, _ = io.WriteString(w, "OkHuman WebUI 未嵌入（构建漏了 //go:embed index.html）")
 		return
 	}
+	// 页面里的 __AUTH_TOKEN__ 换成本实例令牌：WebUI 因此零交互，而第三方网页仍然打不进来
+	// （它读不到本页的令牌，也发不出带 Authorization 的跨站请求）。
+	data = bytes.ReplaceAll(data, []byte("__AUTH_TOKEN__"), []byte(ap.state.Agent.Cfg().Server.AuthToken))
+	// 页面里带着实例令牌，所以不许缓存：换过令牌后浏览器拿着旧页面会一路 401。
+	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(200)
 	_, _ = w.Write(data)
@@ -694,10 +748,6 @@ func (s *statusRecorder) Flush() {
 		f.Flush()
 	}
 }
-
-// noisyGetPaths 高频轮询的只读端点：WebUI / QQ 桥 / 语音每秒甚至每 200ms 打一次，
-// 逐条记会把日志刷爆（实测启动 4 分钟就 196 行访问日志，把真正要查的东西冲掉）
-// —— 这类只按端点累计次数，每 noisyLogWindow（1 小时）一行汇总。
 
 func (s *statusRecorder) WriteHeader(code int) {
 	s.status = code

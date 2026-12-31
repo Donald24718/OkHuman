@@ -49,7 +49,7 @@ func TestCappedBufferOverCap(t *testing.T) {
 
 func TestCappedBufferPartialOver(t *testing.T) {
 	c := newCappedBuffer(4)
-	c.Write([]byte("123456")) // 4 保留 + 2 丢弃
+	n, err := c.Write([]byte("123456")) // 4 保留 + 2 丢弃
 	s := c.String()
 	// 说明在前、正文在后
 	if strings.Index(s, "输出截断") > strings.Index(s, "1234") {
@@ -58,19 +58,31 @@ func TestCappedBufferPartialOver(t *testing.T) {
 	if !strings.HasSuffix(s, "1234") {
 		t.Fatalf("保留正文 1234 缺失: %q", s)
 	}
-	if c.over != 2 {
-		t.Fatalf("over=%d want 2", c.over)
+	if err != nil || n != 6 || c.over != 2 {
+		t.Fatalf("write n=%d err=%v over=%d want n=6 over=2", n, err, c.over)
 	}
 }
 
 // TestBashViaTempScript 方案 B（2026-09-15 移植自 TS 4a5182c）：命令文本进 /tmp 临时脚本、
 // 不进 argv——根治 pkill/pgrep -f 自匹配自杀；进程退出后脚本删除。
 // 验证：1) 运行期没有任何进程的 argv 含命令文本（在脚本文件里，不在 argv）；
-//  2. 输出正常；3) 退出后无新增临时脚本（跑前快照比对——同机其他 OkHuman
-//     实例的并发脚本不算残留）。
+//  2. 输出正常；3) 退出后自己的目录里没有新增脚本（只看 own——同机其它实例、同包
+//     其它测试都不在这个面上）。
+//
+// 断言面必须是**自己的**脚本目录，不是共享的 os.TempDir()：同包里别的测试（或并发的
+// 另一个副本）留下的、仍在跑的脚本会被算成"新增残留"，小邻连撞两次。诱饵那条就是这条
+// hermetic 的反向钉桩——退回 glob 共享 /tmp 必红。
 func TestBashViaTempScript(t *testing.T) {
 	marker := "okhuman-planb-marker-7731"
-	before, _ := filepath.Glob(filepath.Join(os.TempDir(), "okhuman-bash-*.sh"))
+	resetScriptDir(t)
+	own := filepath.Join(t.TempDir(), "own")
+	SetScriptDir(own)
+	decoy := filepath.Join(os.TempDir(), "okhuman-bash-decoy-9.sh")
+	if err := os.WriteFile(decoy, []byte("# 诱饵，不该被本测试算成残留\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(decoy)
+	before, _ := filepath.Glob(filepath.Join(own, "okhuman-bash-*.sh"))
 	done := make(chan string, 1)
 	go func() {
 		out, err := ExecuteTool("bash", map[string]interface{}{
@@ -98,11 +110,16 @@ func TestBashViaTempScript(t *testing.T) {
 			t.Fatalf("命令文本出现在进程 %s 的 argv（应在 /tmp 脚本里，不在 argv）", e.Name())
 		}
 	}
+	// 正向控制（小邻 B）：运行期自己的目录里必须真的有一条脚本，否则"无新增残留"
+	// 会在 SetScriptDir 没生效时空转通过。它与上面的诱饵（L81）是相反方向的两道门。
+	if inflight, _ := filepath.Glob(filepath.Join(own, "okhuman-bash-*.sh")); len(inflight) == 0 {
+		t.Error("运行期自己的目录里没有脚本：残留断言是空的（SetScriptDir 没生效？）")
+	}
 	out := <-done
 	if !strings.Contains(out, marker) {
 		t.Fatalf("输出不含 marker: %q", out)
 	}
-	after, _ := filepath.Glob(filepath.Join(os.TempDir(), "okhuman-bash-*.sh"))
+	after, _ := filepath.Glob(filepath.Join(own, "okhuman-bash-*.sh"))
 	beforeSet := map[string]bool{}
 	for _, f := range before {
 		beforeSet[f] = true

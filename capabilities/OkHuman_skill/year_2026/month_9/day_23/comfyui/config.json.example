@@ -1,0 +1,8 @@
+{
+  "_说明": "本机绑定（config.json 实际值不进 git，见本目录 config.json；本文件只列必填键与填的是哪类东西）",
+  "comfy_root": "<ComfyUI 安装目录绝对路径（main.py 所在目录）>",
+  "host": "<监听地址（一般 127.0.0.1）>",
+  "port": "<监听端口（四位 8 开头数字；服务单元名推导为 comfyui-<port>，日志与探活都用它）>",
+  "cuda_visible_devices": "<钉哪张卡的序号（nvidia-smi 的 index，启动必带 CUDA_DEVICE_ORDER=PCI_BUS_ID）>",
+  "log_file": "<服务日志绝对路径>"
+}

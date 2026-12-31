@@ -1,0 +1,7 @@
+{
+ "name": "tts",
+ "summary": "文字→声音（TTS）能力面入口：本地 Kokoro 合成、中英混读、HTTP 服务（端口与默认音色见 config.json）；要零样本音色克隆（用某个人的声音）走 IndexTTS-2.5，入口 `clone_say.py`，默认音色＝小k（自参考，无削顶）。母文档只做路由：`run.md` 起停与一句话合成、`api.md` 接口参数、`config.md` 配置、`protocols.md` 两套协议区别、`trouble.md` 报错与实测耗时显存、`references/index-tts.md` 克隆的跑法/音色表/同名类选错的坑/男女声判定。整套语音对话见条目 voice-chat。",
+ "note": "agent 自写简介，scout 扫描时优先于 README 首段",
+ "keywords": "朗读 语音合成 文字转语音 声音 tts 晓依 音色 出音频 wav mp3 念给我听 念出来 用我的声音说 性别判定 男声还是女声 性别分类器 voice-gender-classifier 零样本音色克隆 克隆某个人的声音 石荻 默认音色 音色表 克隆试听 用别人的声音说 换音色",
+ "updated_at": "2026-12-26"
+}

@@ -40,7 +40,7 @@ func TestPartialWireFormatNextRound(t *testing.T) {
 		MaxTokens: 1000000, KeepRecentChars: 60000, HardTruncChars: 50000,
 		StreamIdleMS: 30000, CharsPerToken: 2,
 	}, "系统提示", dir)
-	a := New(c, "系统提示", cm)
+	a := New(c, cm)
 	opt := testRunOpt()
 	opt.DataDir = dir
 	if _, err := a.Run(context.Background(), "第一问", opt); err == nil {

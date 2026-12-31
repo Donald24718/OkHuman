@@ -1,0 +1,7 @@
+{
+  "data_root": "<可选：终端手跑时的数据目录根；实例内由主程序注入 OKHUMAN_DATA_ROOT，可不写>",
+  "peers": [
+    {"name": "<同机 agent 名>", "url": "http://127.0.0.1:<端口>"},
+    {"name": "<跨机 agent 名>", "url": "http://<对端地址>:<桥端口>", "token": "<对端 lan-bridge token>", "inst": "<上游端口>"}
+  ]
+}

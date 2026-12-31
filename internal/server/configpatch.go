@@ -22,11 +22,8 @@ type PatchResult struct {
 }
 
 // applyConfigPatch 把配置补丁应用到全局活对象 + 本实例 agent。
-// 即时生效的段：llm（重建客户端）/ context（压缩参数）/
-//
-//	tools（fg_timeout_ms，runOpt 每轮取最新）/ doom（warn_after，每轮取最新）。
-//	需重启的段：server / data / system_prompt。
-//
+// 哪些段即时生效、哪些要重启，以本函数里 applied/restart 两个清单为准（别在这儿另列一份，
+// 2026-12-21 三轮：那份手写清单已经漏过 search/heartbeat、还留着早已改名的 fg_timeout_ms）。
 // 返回 { applied: 即时生效的段, restart: 需要重启才生效的段 }。
 func applyConfigPatch(a *AgentState, patch map[string]interface{}, logf func(format string, args ...interface{})) PatchResult {
 	applied := []string{}
@@ -34,7 +31,23 @@ func applyConfigPatch(a *AgentState, patch map[string]interface{}, logf func(for
 	has := func(s string) bool { _, ok := patch[s]; return ok }
 
 	if has("server") {
-		restart = append(restart, "server（端口/地址，需重启进程）")
+		// server 段三个键生效面不同（2026-12-30 审计：整段进 restart 会把只改令牌的
+		// 补丁说成「未即时生效」——auth_token 其实即时生效）：auth_token 由 CfgRef
+		// 快照实时读（令牌文件也随 SetSelfID 同批重写）→ applied；host/port 只在
+		// 启动时绑监听器 → restart。
+		if sec, ok := patch["server"].(map[string]interface{}); ok {
+			if _, ok := sec["auth_token"]; ok {
+				applied = append(applied, "server.auth_token（即时生效）")
+			}
+			if _, ok := sec["host"]; ok {
+				restart = append(restart, "server.host（需重启进程）")
+			}
+			if _, ok := sec["port"]; ok {
+				restart = append(restart, "server.port（需重启进程）")
+			}
+		} else {
+			restart = append(restart, "server（需重启进程）")
+		}
 	}
 	if has("data") {
 		restart = append(restart, "data（落盘根目录，需重启进程）")
@@ -50,6 +63,9 @@ func applyConfigPatch(a *AgentState, patch map[string]interface{}, logf func(for
 	}
 	if has("tools") {
 		applied = append(applied, "tools（前台超时/命令总时长上限/结果上限，下条命令起生效）")
+	}
+	if has("search") {
+		applied = append(applied, "search（能力包根/词数上限/每词条数，下一次 capabilities 调用起生效）")
 	}
 	if has("doom") {
 		applied = append(applied, "doom（死循环告警阈值，下轮运行生效）")
@@ -90,16 +106,23 @@ func applyConfigPatch(a *AgentState, patch map[string]interface{}, logf func(for
 			SummaryMaxChars:  nc.Context.SummaryMaxChars,
 			StateMaxFiles:    nc.Context.StateMaxFiles,
 			StateMaxChars:    nc.Context.StateMaxChars,
+			SendThinkingBack: nc.Context.SendThinkingBack,
 		})
 	}
-	if has("tools") { // 工具超时热更新（2026-10-02）：重建工具表 + 新上限，下条命令生效
-		tools.Configure(nc.Tools.FgTimeoutSec*1000, nc.Tools.TimeoutSec*1000)
+	if has("tools") || has("search") { // 工具表由配置现生成：tools 段与 search 段都进描述文本
+		// （2026-10-02 起是超时，2026-12-21 起还有 capabilities 的根与上限）。两者都要重建，
+		// 只重建其一就会让描述与实际不一致——那正是我们要消掉的"描述说谎"。
+		tools.Configure(nc.Tools.FgTimeoutSec*1000, nc.Tools.TimeoutSec*1000, tools.SearchSpec{
+			Roots: nc.Search.Roots, MaxWords: nc.Search.MaxWords, Top: nc.Search.Top,
+		})
 	}
 	// 自我生命感知输入随配置热更新（llm base_url / server 段变化）
 	a.CM().SetSelfInfo(ctxmgr.SelfInfo{Port: nc.Server.Port, DataDir: nc.Data.Dir, LLMBaseURL: nc.LLM.BaseURL})
-	tools.SetSelfID(nc.Server.Port, nc.Data.Dir) // 工具子进程的身份声明随配置一起走
+	if err := tools.SetSelfID(nc.Server.Port, nc.Data.Dir, nc.Server.AuthToken); err != nil { // 随配置一起走
+		logf("[auth] 警告：令牌写不进 %s/auth-token，独立服务将取不到它：%v", nc.Data.Dir, err)
+	}
 	a.CfgRef.Store(nc)
-	// tools / doom 段：由 runOpt 每轮现取，无需动作
+	// doom 段由 runOpt 每轮现取，无需动作；tools 段必须重建工具表（描述里的上限与实际执行同源）
 	return PatchResult{Applied: dedupe(applied), Restart: dedupe(restart)}
 }
 
@@ -125,7 +148,6 @@ func reloadAgentPrompt(a *AgentState) prompt.Loaded {
 		a.PromptFiles = nil
 		a.PromptFallback = true
 		a.CM().SetSystemPrompt(r.Prompt)
-		a.Agent().SetSystemPrompt(r.Prompt)
 		return r
 	}
 	var mdNames []string
@@ -157,17 +179,12 @@ func reloadAgentPrompt(a *AgentState) prompt.Loaded {
 	a.PromptFiles = files
 	a.PromptFallback = fallback
 	a.CM().SetSystemPrompt(p)
-	a.Agent().SetSystemPrompt(p)
 	pfiles := make([]prompt.File, 0, len(files))
 	for _, f := range files {
 		pfiles = append(pfiles, prompt.File{Name: f.Name, Chars: f.Chars})
 	}
 	return prompt.Loaded{Prompt: p, Files: pfiles, Fallback: fallback}
 }
-
-// ---------- App（对应 TS createApp） ----------
-
-// Hooks /reset 重建会话后回调（重挂落盘监听）；配置页保存后回调（入口落盘 config/user.json 用）
 
 func dedupe(xs []string) []string {
 	seen := map[string]bool{}

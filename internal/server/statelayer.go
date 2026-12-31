@@ -2,7 +2,9 @@ package server
 
 // 状态层的对外入口（2026-11-29 主人定）。两个前端，一份实现：
 //   - 内置元工具 state（我自己调）→ stateCall
-//   - HTTP（外部插件/本机进程调，不经过模型）→ GET /state、POST /state/add、POST /state/remove
+//   - HTTP（外部插件/本机进程调，不经过模型）→ GET /state（只读）
+// 注册与取消只有内置元工具一条路：POST /state/add、/state/remove 于 2026-12-20 删掉——
+// 全机零调用方（webui 只在空状态文案里提过名字，桥白名单不含，插件零引用，日志零次）。
 //
 // 这里只做取数、参数校验与错误文本；语义（注册表、增量注入、变化检测、压缩后刷新）
 // 全在 internal/context/state.go。两条路径共用同一个 Manager，因此外部插件注册的文件
@@ -49,6 +51,11 @@ func stateCall(m *ctxmgr.Manager, args map[string]interface{}) (string, error) {
 				fmt.Fprintf(&b, "- %s（当前读不到）\n", it.Path)
 				continue
 			}
+			if it.OverLimit {
+				// Chars 是下界（readStateCapped 到闸收手），不报精确数——与快照/增量项同口径
+				fmt.Fprintf(&b, "- %s（至少 %d 字符：超单文件上限 %d，未整份读，不会注入）\n", it.Path, it.Chars, maxChars)
+				continue
+			}
 			fmt.Fprintf(&b, "- %s（%d 字符）\n", it.Path, it.Chars)
 		}
 		return strings.TrimRight(b.String(), "\n"), nil
@@ -64,34 +71,4 @@ func (ap *App) handleStateList(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]interface{}{
 		"max_files": maxFiles, "max_chars": maxChars, "items": m.StateList(),
 	})
-}
-
-// handleStateAdd / handleStateRemove POST {path} —— 外部插件注册/取消。
-// 与 /inject 一样允许在 run 进行中调用（Manager 内部按 changeMu 串行，不并发改会话）。
-func (ap *App) handleStateAdd(w http.ResponseWriter, r *http.Request) {
-	body := tryReadJSON(r)
-	if body == nil {
-		writeJSON(w, 400, map[string]interface{}{"error": "请求体要是 JSON：{\"path\": \"/绝对路径\"}"})
-		return
-	}
-	detail, err := ap.state.Agent.CM().StateAdd(strOf(body["path"]))
-	if err != nil {
-		writeJSON(w, 400, map[string]interface{}{"error": err.Error()})
-		return
-	}
-	writeJSON(w, 200, map[string]interface{}{"ok": true, "detail": detail})
-}
-
-func (ap *App) handleStateRemove(w http.ResponseWriter, r *http.Request) {
-	body := tryReadJSON(r)
-	if body == nil {
-		writeJSON(w, 400, map[string]interface{}{"error": "请求体要是 JSON：{\"path\": \"/绝对路径\"}"})
-		return
-	}
-	detail, err := ap.state.Agent.CM().StateRemove(strOf(body["path"]))
-	if err != nil {
-		writeJSON(w, 400, map[string]interface{}{"error": err.Error()})
-		return
-	}
-	writeJSON(w, 200, map[string]interface{}{"ok": true, "detail": detail})
 }

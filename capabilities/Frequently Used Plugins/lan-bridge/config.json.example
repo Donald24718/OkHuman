@@ -1,0 +1,13 @@
+{
+  "_说明": "本机绑定（config.json 实际值不进 git；本文件只列键与填的是哪类东西；新机器照本文件复制为 config.json 再填值）",
+  "listen": {
+    "host": "<监听地址（0.0.0.0 = 整个局域网可达）>",
+    "port": "<桥监听端口（数字）>"
+  },
+  "token": "<桥 token（留空 = 首启自动生成 32 位 hex 写回本文件）>",
+  "instances": [
+    { "id": "<上游实例 id（用其端口名）>", "url": "<上游实例完整 URL（本机必须 127.0.0.1 带端口）>" }
+  ],
+  "default_instance": "<默认实例 id（空 = instances 第一条）>",
+  "data_root": "<OkHuman 数据目录根（可选；上游实例令牌取 <根>/okhuman-<端口>/auth-token；OKHUMAN_DATA_ROOT 环境变量优先）>"
+}

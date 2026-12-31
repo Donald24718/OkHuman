@@ -1,0 +1,10 @@
+{
+  "_说明": "asr 服务配置：键清单以本文件为准，全部必填；config.json 缺文件或缺键时 start.sh / transcribe.sh 明确报错退出（退出 4），不静默默认。model / mmproj 是相对本目录的路径（models/ 下）；threads 是本机 CPU 线程数；占位符内的值仅为示例。",
+  "port": "<服务端口，如 8090>",
+  "host": "<绑定地址，如 127.0.0.1>",
+  "model": "models/<模型主文件 .gguf>",
+  "mmproj": "models/<mmproj .gguf>",
+  "threads": "<CPU 线程数，如 16>",
+  "ctx": "<上下文长度，如 8192>",
+  "model_name": "<请求里 model 字段的取值，如 qwen3-asr-0.6b>"
+}

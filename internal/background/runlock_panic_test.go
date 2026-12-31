@@ -29,20 +29,3 @@ func TestRunLockReleasedAfterPanic(t *testing.T) {
 		t.Fatal("panic 后第二次 Run 阻塞（令牌未归还）")
 	}
 }
-
-// panic 时 idleWaiters 也必须被唤醒（否则 WaitIdle 永久挂住）。
-func TestRunLockWaitIdleWokenAfterPanic(t *testing.T) {
-	l := NewRunLock()
-	go func() {
-		defer func() { _ = recover() }()
-		_ = l.Run(func() error { panic("boom") })
-	}()
-	time.Sleep(50 * time.Millisecond) // 让 run 起来
-	done := make(chan struct{})
-	go func() { l.WaitIdle(); close(done) }()
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("panic 后 WaitIdle 未被唤醒")
-	}
-}

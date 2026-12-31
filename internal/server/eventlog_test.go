@@ -17,7 +17,7 @@ import (
 
 func getJSON(ap http.Handler, path string, out interface{}) int {
 	rec := httptest.NewRecorder()
-	ap.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+	serveAuth(ap, rec, httptest.NewRequest(http.MethodGet, path, nil))
 	if rec.Code == 200 && out != nil {
 		_ = json.Unmarshal(rec.Body.Bytes(), out)
 	}
@@ -100,6 +100,7 @@ func TestEventLogNewClientReplay(t *testing.T) {
 // /events/poll 端点（WebUI 短轮询）
 func TestEventsPollEndpoint(t *testing.T) {
 	cfg := config.Default()
+	cfg.Server.AuthToken = testToken
 	cfg.Data.Dir = t.TempDir()
 	a := CreateAgentState(cfg, llm.NewFakeLLM(nil), "sys", []PromptFileInfo{}, true, "")
 	st := NewAppState(cfg, t.TempDir(), a)
@@ -134,13 +135,14 @@ func TestEventsPollEndpoint(t *testing.T) {
 // 读不到 LLM 字节 → 空闲计时器误判超时；压缩连累三次重试后触发硬截断丢记忆。
 func TestSlowSSEClientDoesNotStallRun(t *testing.T) {
 	cfg := config.Default()
+	cfg.Server.AuthToken = testToken
 	cfg.Data.Dir = t.TempDir()
 	big := strings.Repeat("字", 200000) // 400KB 正文 → 远超 socket 缓冲（客户端不读必然写满）
 	a := CreateAgentState(cfg, llm.NewFakeLLM([]llm.FakeStep{{Type: "text", Text: big}}),
 		"sys", []PromptFileInfo{}, true, "")
 	st := NewAppState(cfg, t.TempDir(), a)
 	ap := New(st, nil)
-	srv := httptest.NewServer(ap)
+	srv := httptest.NewServer(authAs(ap))
 	defer srv.Close()
 
 	host := strings.TrimPrefix(srv.URL, "http://")

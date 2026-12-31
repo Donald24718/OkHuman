@@ -1,10 +1,12 @@
 package tools
 
-// 工具系统（2026-09-07）：元工具只有 bash —— 一切外部操作（文件读写改、搜索、
+// 工具系统（2026-09-07）：第一个元工具 bash —— 一切外部操作（文件读写改、搜索、
 // 抓被截断的 log 全文）都靠它。2026-11-29 加了第二个元工具 state（状态层的注册/
 // 取消/查看）：它的语义不在本包（真相在 internal/context），这里只有工具表与一根
 // 接线（SetStateHandler）：不直接 import context——本包是被 context 调用的低层，
 // 且 /reset 会换 Manager 实例，接线让"当前是哪个 Manager"这件事留在 server 手里。
+// 2026-12-20 加了第三个元工具 view_image（看图）：读图与 base64 在本包，侧车登记在
+// server（附件列表与侧车目录都在那边），同样是一根接线（SetImageViewHandler）。
 //
 // 工具表由配置现生成（2026-10-02：命令总时长上限从硬编码 600s 改为
 // tools.timeout_sec 可配）：同配置 → 逐字同文本 → KV 前缀稳定。改 tools 段
@@ -15,11 +17,13 @@ package tools
 import (
 	"bytes"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -49,21 +53,35 @@ var (
 	procStart = time.Now()
 )
 
-// SetSelfID 向工具子进程声明"跑它的是哪个实例"：OKHUMAN_SELF_URL（回信/请求的去处）与
-// OKHUMAN_DATA_DIR（本实例的数据目录）。同机多实例共用同一份插件时，插件靠 config 里的
+// SetSelfID 向工具子进程声明"跑它的是哪个实例"：OKHUMAN_SELF_URL（回信/请求的去处）、
+// OKHUMAN_DATA_DIR（本实例的数据目录）与 OKHUMAN_AUTH_TOKEN（调本实例 API 要带的令牌，
+// `Authorization: Bearer $OKHUMAN_AUTH_TOKEN`；2026-12-24 鉴权改 token 后不加这条，
+// 插件的回调会一律 401）。同机多实例共用同一份插件时，插件靠 config 里的
 // self 会认错人（2026-11-11 实测：8452 用了 8451 的 config，回信投进了 8451、等待记录
 // 落在同一个目录）。声明由拥有身份的一方给出，插件不必去猜父进程是谁。
+//
+// 另外把生效令牌写进 <dataDir>/auth-token（0600，内容就是令牌本身、无换行）。env 只到
+// **工具子进程**，而 cron / lan-bridge / gpu-window 这类同机独立常驻服务永远收不到它；让它们
+// 各自配实例 config 路径，又会随运行树搬家、换令牌而失步。数据目录按端口定位（okhuman-<端口>），
+// 由实例自己每次启动、每次改令牌时重写，读方不必缓存也不必猜。写失败返回给调用方记日志。
 var selfID atomic.Value // []string，形如 ["OKHUMAN_SELF_URL=http://127.0.0.1:8451", ...]
 
-func SetSelfID(port int, dataDir string) {
+func SetSelfID(port int, dataDir, authToken string) error {
 	e := []string{}
 	if port > 0 {
 		e = append(e, fmt.Sprintf("OKHUMAN_SELF_URL=http://127.0.0.1:%d", port))
+	}
+	if authToken != "" {
+		e = append(e, "OKHUMAN_AUTH_TOKEN="+authToken)
 	}
 	if dataDir != "" {
 		e = append(e, "OKHUMAN_DATA_DIR="+dataDir)
 	}
 	selfID.Store(e)
+	if dataDir == "" || authToken == "" {
+		return nil
+	}
+	return os.WriteFile(filepath.Join(dataDir, "auth-token"), []byte(authToken), 0600)
 }
 
 func selfIDEnv() []string {
@@ -131,7 +149,9 @@ func CleanupStaleScripts() int {
 // Configure 设置工具超时并重建工具表：启动时一次，tools 段热更新时再调。
 // 新上限对"下一条命令"生效；已在跑的命令沿用其启动时的上限。
 // atomic.Pointer 与 context.ConfigureInjectResolver 同构（与在飞 LLM 调用的读并发）。
-func Configure(fgMS, timeoutMS int) {
+func Configure(fgMS, timeoutMS int, ss SearchSpec) {
+	ss = normalizeSearch(ss)
+	searchSpec.Store(&ss) // 全系统唯一存点：工具描述与执行读的是同一份（由参数生成，不是谁先调用）
 	if timeoutMS <= 0 || timeoutMS > MaxToolTimeoutMS {
 		timeoutMS = DefaultToolTimeoutMS
 	}
@@ -140,7 +160,7 @@ func Configure(fgMS, timeoutMS int) {
 	}
 	toolTimeoutMS.Store(int64(timeoutMS))
 	toolFgMS.Store(int64(fgMS))
-	s := buildTools(fgMS, timeoutMS)
+	s := buildTools(fgMS, timeoutMS, ss)
 	toolsSpec.Store(&s)
 }
 
@@ -149,19 +169,23 @@ func Specs() []types.ToolSpec {
 	if p := toolsSpec.Load(); p != nil {
 		return *p
 	}
-	Configure(DefaultFgTimeoutMS, DefaultToolTimeoutMS) // 未接线兜底（测试/误用）
+	// 未接线兜底：agent 包的测试直接构造 agent、不走 main 的 Configure（2026-12-21 二轮我按"不可达"
+	// 删过这条，当场 nil panic）。保留，但它是兜底不是入口：生产入口只有 Configure 一处。
+	Configure(DefaultFgTimeoutMS, DefaultToolTimeoutMS, SearchSpec{})
 	return *toolsSpec.Load()
 }
 
-// buildTools 由超时参数生成工具表：同参数 → 逐字同文本 → KV 前缀稳定
-func buildTools(fgMS, timeoutMS int) []types.ToolSpec {
+// buildTools 由超时参数生成工具表：同参数 → 逐字同文本 → KV 前缀稳定。
+// capabilities 那一条由调用方传入的 ss 生成（不是去读全局）：它描述里的根目录与上限必须与
+// 实际执行一致——写死会导致我基于假数字做决策（同 tools.timeout_sec 的教训）。
+func buildTools(fgMS, timeoutMS int, ss SearchSpec) []types.ToolSpec {
 	fgSec, toSec := fgMS/1000, timeoutMS/1000
 	return []types.ToolSpec{
 		{
 			Name: "bash",
 			Description: "执行 bash 命令（异步并行；输出超长被截断时，全文已写入 log 文件、截断处会给出路径，用 bash 的 cat / grep / tail 抓回）。" +
 				fmt.Sprintf("前台等待 %d 秒未完成自动转后台（你收到通知后继续干活，结果在轮内下一个工具调用间隙或下一次 run 带回来）；命令总时长超 %d 秒被强制终止（整个命令进程组）。", fgSec, toSec) +
-				fmt.Sprintf("起长驻服务（python 服务器等）必须离开本工具的进程组，否则会被 %d 秒超时连带杀掉。默认写法（立即返回不占管道，且活得过本进程重启）：systemd-run --user --unit=<唯一名> --collect --property=StandardOutput=append:<日志> <启动命令>，之后 systemctl --user 查/停；日志别落 tmpfs。", toSec) +
+				fmt.Sprintf("起长驻服务（python 服务器等）必须离开本工具的进程组，否则会被 %d 秒超时连带杀掉。默认写法（立即返回不占管道，且活得过本进程重启）：systemd-run --user --unit=<唯一名> --collect --property=StandardOutput=append:<日志> <启动命令>，之后 systemctl --user 查/停。", toSec) +
 				"无 user manager（systemd-run 报 Failed to connect to bus）才退回 setsid 三件套：(setsid <启动命令> < /dev/null > <日志> 2>&1 &)——三件套缺一不可（少重定向会挂死 Wait）；setsid 只换会话不换 cgroup：本进程所在单元被重启时它连坐被杀，本进程崩溃时它成孤儿带着旧配置继续跑。" +
 				"命令会先过一道静态检查（guard）：`rm -rf $d/`、`rm -rf /`、`find … -delete`（未先 -print）、`chmod/chown -R` 打到系统根、`kill 0`、`git push -f`、`> 覆盖已存在的文件`——命中就不执行，并给出更安全写法（没有绕过开关）。它只认形状，换个写法就看不见（`xargs rm`、python `shutil.rmtree`）；同理这些也不会因改写变安全，得你自己判断：`rsync --delete`、`git reset --hard`、`git clean -fdx`、`docker … --volumes`、`mkfs/dd/删卷`、改另一台机器——其中不可逆又无法预览的先问主人。",
 			Parameters: types.ToolParameters{
@@ -179,9 +203,9 @@ func buildTools(fgMS, timeoutMS int) []types.ToolSpec {
 			Description: "管理「状态层」：把指定文本文件注册进上下文，并由系统持续维持它的当前版本。" +
 				"add=只登记（正文要到下一次思考之前才进上下文，**这一轮我看不到它**；要现在看就用 bash cat）；此后这个文件被改动（谁改的都行），系统会在下一次思考之前自动注入新版，我不必去 cat（我自己在这一轮里用 bash 改了它也一样：下一次工具调用之前就会注入新版，我会在上下文里看到自己刚写的内容）；" +
 				"remove=取消注册，此前注入的内容一律作废；list=列出当前在册文件、各自字符数与当下的上限。" +
-				"两条上限都是直接报错、不截断也不隐式淘汰：在册个数已满要先 remove，单文件超过字符上限就拒绝注入。" +
-				"path 必须是绝对路径。只把**长期有效**的东西放进来（说明文档、我自己的项目笔记）；" +
-				"一次性的东西不要注册——它会每轮都占上下文。要读内容本身用 bash，本工具只管注册与取消。",
+				"只注册导航文档：`README.md` / `SKILL.md` / `PROJECT.md` 这类母文档；它们的子文档、日志、临时稿、正在改的稿子都不注册——那些按需 `cat`。" +
+				"两条上限都是直接报错、不截断也不隐式淘汰：在册个数已满，就 remove 掉目前用不到的那份再加；单文件超过字符上限就拒绝注入。" +
+				"path 必须是绝对路径。要读内容本身用 bash，本工具只管注册与取消。",
 			Parameters: types.ToolParameters{
 				Type: "object",
 				Properties: map[string]interface{}{
@@ -193,7 +217,125 @@ func buildTools(fgMS, timeoutMS int) []types.ToolSpec {
 				Required: []string{"action"},
 			},
 		},
+		{
+			Name: "view_image",
+			Description: "看图：把一个图片文件注入我自己的上下文（原图 native，不缩放不压质）——画面内容、构图、颜色、图里的文字我都直接读。" +
+				"它读的是磁盘上当下的文件，所以我自己写的 SVG、截的图、别人落盘的附件都能看；看完要改，改的还是那个文件。" +
+				"path 必须是绝对路径；只认 png / jpg / jpeg / webp / gif / bmp，上限 64 MB。" +
+				"图片不在本工具返回的文本里：它作为附件并入同一条 tool 消息的 content parts，本次运行里的下一次思考就能看见。" +
+				"附件与渠道送进来的图同一套机制——可被剥离（/strip-injects），压缩时只留占位，不常驻窗口。" +
+				"要看的若是视频：先用 bash + ffmpeg 抽帧成图片再调本工具；音频走 ASR 插件。",
+			Parameters: types.ToolParameters{
+				Type: "object",
+				Properties: map[string]interface{}{
+					"path": map[string]interface{}{"type": "string",
+						"description": "图片文件绝对路径（png/jpg/jpeg/webp/gif/bmp，≤64MB）"},
+				},
+				Required: []string{"path"},
+			},
+		},
+		capabilitiesSpec(ss),
+		{
+			// 只声明不调用：系统写进来的话成对挂在这个名字下，模型误调得到固定提示。
+			Name:        "system_notice",
+			Description: "系统内部容器，禁止调用：只供系统写入心跳、后台通知、重复调用提醒等；参数只有 kind，但不要发起或重复调用 system_notice。可调用工具只有 bash、state、view_image、capabilities。",
+			Parameters: types.ToolParameters{
+				Type:       "object",
+				Properties: map[string]interface{}{"kind": map[string]interface{}{"type": "string", "description": "容器类型：heartbeat / bg_notice / doom_warn / doom_stop / orphan_tool"}},
+			},
+		},
 	}
+}
+
+// view_image 的接线（2026-12-20）。与 stateHandler 同理用 atomic.Pointer：侧车目录与附件
+// 列表都在 server 那边，本包是低层，不 import 回去；换 App / 重启续接时换接的也可能是旧对象。
+var imageHandler atomic.Pointer[func([]types.ContentPart) (string, error)]
+
+// SetImageViewHandler 接上图看工具的登记方。传 nil 只会让调用时报错：工具表按配置现生成
+// （保 KV 前缀稳定），接线状态不参与，工具不会从表里消失——只有测试会传 nil。
+func SetImageViewHandler(fn func([]types.ContentPart) (string, error)) {
+	if fn == nil {
+		imageHandler.Store(nil)
+		return
+	}
+	imageHandler.Store(&fn)
+}
+
+// 附件有独立的 settle / discard 回调；未接线时均为无操作。
+var injectSettle, injectDiscard atomic.Pointer[func(string)]
+
+func SetInjectSettler(fn func(string))   { setInjectCallback(&injectSettle, fn) }
+func SettleInject(id string)             { callInjectCallback(&injectSettle, id) }
+func SetInjectDiscarder(fn func(string)) { setInjectCallback(&injectDiscard, fn) }
+func DiscardInject(id string)            { callInjectCallback(&injectDiscard, id) }
+func setInjectCallback(dst *atomic.Pointer[func(string)], fn func(string)) {
+	if fn == nil {
+		dst.Store(nil)
+		return
+	}
+	dst.Store(&fn)
+}
+func callInjectCallback(src *atomic.Pointer[func(string)], id string) {
+	if h := src.Load(); h != nil {
+		(*h)(id)
+	}
+}
+
+// maxImageBytes 看图上限：源文件闸，也是侧车链路上唯一的大小闸。
+const maxImageBytes = 64 << 20
+
+// imageMime 扩展名 → MIME。不在表里就判"不是可注入的图片"：不猜内容，视频先抽帧。
+var imageMime = map[string]string{
+	".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+	".webp": "image/webp", ".gif": "image/gif", ".bmp": "image/bmp",
+}
+
+// toolViewImage 读文件 → data URL parts → 交给接线的登记方，只回附件 id。
+// 不做的两件事是有意的：不转码（主进程零图像编码，要转用 bash + ffmpeg）、不抽帧（ffmpeg 是外部依赖）。
+func toolViewImage(args map[string]interface{}) (string, []string, error) {
+	raw, ok := requireStr(args, "path")
+	if !ok || raw == "" {
+		return "", nil, fmt.Errorf("path 必填（图片文件绝对路径）")
+	}
+	if !filepath.IsAbs(raw) {
+		return "", nil, fmt.Errorf("path 必须是绝对路径，得到 %q", raw)
+	}
+	h := imageHandler.Load()
+	if h == nil {
+		return "", nil, fmt.Errorf("看图未接线：本实例没有可用的侧车目录")
+	}
+	mime, known := imageMime[strings.ToLower(filepath.Ext(raw))]
+	if !known {
+		return "", nil, fmt.Errorf("%s 不是可注入的图片（只认 png/jpg/jpeg/webp/gif/bmp）；视频先用 bash + ffmpeg 抽帧，音频走 ASR 插件", raw)
+	}
+	st, err := os.Stat(raw)
+	if err != nil {
+		return "", nil, fmt.Errorf("读不到 %s：%v", raw, err)
+	}
+	if st.IsDir() {
+		return "", nil, fmt.Errorf("%s 是目录（给图片文件的路径）", raw)
+	}
+	if st.Size() > maxImageBytes {
+		return "", nil, fmt.Errorf("%s 有 %d 字节，超过 %d 上限：先用 bash 缩小再注入", raw, st.Size(), maxImageBytes)
+	}
+	data, err := os.ReadFile(raw)
+	if err != nil {
+		return "", nil, fmt.Errorf("读不到 %s：%v", raw, err)
+	}
+	part, err := types.FromPartMap(map[string]interface{}{
+		"type": "image_url",
+		"image_url": map[string]interface{}{
+			"url": "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(data),
+		},
+	})
+	if err != nil {
+		return "", nil, fmt.Errorf("构造 image_url part 失败：%v", err)
+	}
+	id, err := (*h)([]types.ContentPart{part})
+	if err != nil {
+		return "", nil, err
+	}
+	return fmt.Sprintf("已读图 %s（%s，%d 字节，附件 %s）——画面接在本条结果之后。", raw, mime, st.Size(), id), []string{id}, nil
 }
 
 // stateHandler 状态层动作的执行方（2026-11-29）。
@@ -241,16 +383,80 @@ func numArg(v interface{}) (float64, bool) {
 // ToolFailPrefix 工具执行失败结果的统一前缀（agent 与后台判定成功/失败用）
 const ToolFailPrefix = "工具执行失败: "
 
-// ExecuteTool 执行工具（唯一 bash；错误以返回 error 抛出，由 agent 并入字符串）
+// ExecuteTool 执行工具（错误以 error 抛出，由 agent 并入字符串）。不关心附件的调用方用它。
 func ExecuteTool(name string, args map[string]interface{}) (string, error) {
+	text, _, err := ExecuteToolWithAttaches(name, args)
+	return text, err
+}
+
+// ExecuteToolWithAttaches 同一路由，额外带回本次调用产生的附件 id（只有 view_image 会产，
+// 2026-12-20）。附件不进 Text：会话里的位置由 agent 决定（tool 结果之后），见 types.ToolOutcome。
+func ExecuteToolWithAttaches(name string, args map[string]interface{}) (string, []string, error) {
+	// system_notice 先答，且**不参与参数校验**（小邻 2026-12-31 提的前置）：它那句
+	// 「禁止调用…不要重试」是有意写来止住重试的；若先报「未知参数 kind」，模型收到的是
+	// 参数纠错，会换个键再试一遍——白烧一轮，止重试的保证也没了。
+	if name == "system_notice" {
+		return systemNoticeRefusal, nil, nil
+	}
+	if err := checkToolArgs(name, args); err != nil {
+		return "", nil, err
+	}
 	switch name {
 	case "bash":
-		return toolBash(args) // 参数错误 → error，由 agent 并入 ToolFailPrefix 字符串（与 TS throw→catch 等价）
+		text, err := toolBash(args) // 参数错误 → error，由 agent 并入 ToolFailPrefix 字符串（与 TS throw→catch 等价）
+		return text, nil, err
 	case "state":
-		return toolState(args) // 语义在接线的执行方（context），这里只透传（见 stateHandler）
+		text, err := toolState(args) // 语义在接线的执行方（context），这里只透传（见 stateHandler）
+		return text, nil, err
+	case "view_image":
+		return toolViewImage(args) // 读图在本包，侧车登记在接线的执行方（server），见 imageHandler
+	case "capabilities":
+		text, err := toolCapabilities(args) // 引擎在 internal/capsearch；本包只做参数、并发、返回形状
+		return text, nil, err
 	default:
-		return "", fmt.Errorf("未知工具: %s（元工具只有 bash 与 state）", name)
+		return "", nil, fmt.Errorf("未知工具: %s（元工具只有 bash、state、view_image、capabilities 与系统容器 system_notice）", name)
 	}
+}
+
+// systemNoticeRefusal 误调用 system_notice 的固定回话（只有一份：文案被描述与测试逐字钉着）。
+const systemNoticeRefusal = "禁止调用 system_notice：这是系统内部容器，不是可调用工具；请改用 bash、state、view_image 或 capabilities，不要重试。"
+
+// checkToolArgs 拒绝不在声明里的参数（2026-12-31；小邻 报的形状，我在 8451 亲自复现）。
+// 之前这里什么都不做：args 里一个没人认领的键被**静默丢掉**，调用方看不出区别——
+// capabilities(q=…, self=true) 打在旧二进制上只回普通搜索结果、不报错，于是
+// 「这台不认这个参数」与「这台真的没有这个能力」两种结果一模一样，混用期里分不开。
+// 同一个失败类还有一个配了几天从没生效的旧键（config 里的 tools.timeout_ms）。
+// 这里把它变成当场说清楚：点名是哪个键，并列出这个工具真正接受哪些键。
+// 只按 Specs() 的声明判——声明就是给模型看的那份，不另立第二份清单。未知工具不在这里报，
+// 由下面的 default 报（那里能列出全部合法工具名，比这里准）。
+func checkToolArgs(name string, args map[string]interface{}) error {
+	var props map[string]interface{}
+	for _, sp := range Specs() {
+		if sp.Name == name {
+			props = sp.Parameters.Properties
+			break
+		}
+	}
+	if props == nil {
+		return nil
+	}
+	var bad []string
+	for k := range args {
+		if _, ok := props[k]; !ok {
+			bad = append(bad, k)
+		}
+	}
+	if len(bad) == 0 {
+		return nil
+	}
+	sort.Strings(bad)
+	legal := make([]string, 0, len(props))
+	for k := range props {
+		legal = append(legal, k)
+	}
+	sort.Strings(legal)
+	return fmt.Errorf("未知参数: %s —— %s 只接受 %s。不认识的键以前会被静默丢掉（看着像调用成功），"+
+		"所以这里不忽略它；请照上面列出的名字重新调用。", strings.Join(bad, ", "), name, strings.Join(legal, ", "))
 }
 
 // toolBash bash 元工具：detached 独立进程组 + 超时杀整组。
@@ -266,10 +472,10 @@ func toolBash(args map[string]interface{}) (string, error) {
 	// guard（2026-11-08）：只硬拦「可低成本换成更安全写法」的灾难形状，无逃生门
 	// ——不给 agent 留 --force 出口，要放开只能改 guard.go。语义上必须如此的（rsync --delete、
 	// git reset --hard、mkfs、dd、down -v）不在此列，见 guard.go 头注释与 fixture 测试。
-	if blocked, _ := guardCommand(command); blocked != nil {
+	blocked, guardNotes := guardCommand(command) // 副作用预览顺带取回：它只在未拦时算一遍，别再算第二遍
+	if blocked != nil {
 		return "", fmt.Errorf("bash 未执行（被 guard 拦下）\n%s", blocked.String())
 	}
-	guardNotes := guardNotes(command)
 
 	// 上限来自配置 tools.timeout_sec（2026-10-02；旧为硬编码 600）
 	limitSec := int(toolTimeoutMS.Load()) / 1000
@@ -368,8 +574,6 @@ func toolBash(args map[string]interface{}) (string, error) {
 // maxToolOutputBytes 单流（stdout/stderr 各自）输出封顶（2026-09-14 审计 H3 修）
 const maxToolOutputBytes = 32 << 20
 
-// cappedBuffer 保留前 n 字节；超出部分丢弃但持续读取（管道保持排空、子进程
-// 永不阻塞在写管道上），并记录被丢弃字节数供截断说明用。
 type cappedBuffer struct {
 	buf  bytes.Buffer
 	cap  int
@@ -378,8 +582,10 @@ type cappedBuffer struct {
 
 func newCappedBuffer(n int) *cappedBuffer { return &cappedBuffer{cap: n} }
 
+// Write 必须返回收到的全部字节数；cappedBuffer 保留前 cap 字节并持续排空，超出部分只计入 over。
 func (c *cappedBuffer) Write(p []byte) (int, error) {
 	room := c.cap - c.buf.Len()
+	originalLen := len(p)
 	if room >= len(p) {
 		return c.buf.Write(p)
 	}
@@ -388,7 +594,7 @@ func (c *cappedBuffer) Write(p []byte) (int, error) {
 		p = p[room:]
 	}
 	c.over += int64(len(p))
-	return len(p), nil
+	return originalLen, nil
 }
 
 func (c *cappedBuffer) String() string {

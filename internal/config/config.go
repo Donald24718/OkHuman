@@ -4,12 +4,14 @@ package config
 // 来源优先级：默认值 < config/default.json < config/user.json < 环境变量
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"math"
 	"os"
 	"path/filepath"
 	"reflect"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -24,6 +26,7 @@ type Config struct {
 	Data         DataCfg         `json:"data"`
 	Context      ContextCfg      `json:"context"`
 	Tools        ToolsCfg        `json:"tools"`
+	Search       SearchCfg       `json:"search"`
 	Doom         DoomCfg         `json:"doom"`
 	Heartbeat    HeartbeatCfg    `json:"heartbeat"`
 }
@@ -31,13 +34,27 @@ type Config struct {
 type ServerCfg struct {
 	Host string `json:"host"`
 	Port int    `json:"port"`
+	// AuthToken：API 的访问令牌。所有端点都要带 `Authorization: Bearer <token>`，
+	// 恒定时间比较。源码与 default.json 里都没有值——值只存在于实例的 config/user.json，
+	// 首次启动由 NewAuthToken 生成并落盘（日志不打印它）。
+	AuthToken string `json:"auth_token"`
+}
+
+// NewAuthToken 生成 API 访问令牌（32 字节 crypto/rand，hex）。
+func NewAuthToken() (string, error) {
+	var b [32]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b[:]), nil
 }
 
 type LLMCfg struct {
 	BaseURL string `json:"base_url"`
 	Model   string `json:"model"`
 	APIKey  string `json:"api_key"`
-	// TimeoutSec 非流式 complete 的整体请求超时（秒）。
+	// TimeoutSec 流式空闲超时的**下限**（秒）：实际空闲超时 = max(本值, 10 分钟)。不是整体请求超时
+	// ——非流式 Complete 已于 2026-11-12 删除。调大它只会抬高空闲判定，不会给请求加总闸。
 	TimeoutSec int `json:"timeout_sec"`
 	// StreamIdleSec 主循环流式空闲超时（秒，2026-10-18 A5）：连续这么久没有任何
 	// wire 字节（含 ": ping" 注释帧）→ 判空闲超时、本轮报错收尾。此前主循环
@@ -80,6 +97,12 @@ type ContextCfg struct {
 	// 取消注入，超了不截断、不静默跳过（见 context/state.go）。
 	StateMaxFiles int `json:"state_max_files"`
 	StateMaxChars int `json:"state_max_chars"`
+	// SendThinkingBack：思考回传。true（默认，与 2026-12-27 之前的行为一致）= 组装载荷时把
+	// 历史 assistant 消息的 reasoning_content 一并送回模型；false = 思考只留在会话记录与 WebUI，
+	// 不进载荷。两头都是真需求：有的后端（Mistral 5 Nano 一族，HF 讨论 #68/#71 多例）把回传的
+	// 思考当历史接着复读，长上下文里成循环；而这类模型的官方模板本身会渲染 reasoning_content，
+	// 说明训练时见过它。两种后果都没有机械判据会报出来，故做成可配，默认不动现状。
+	SendThinkingBack bool `json:"send_thinking_back"`
 }
 
 type ToolsCfg struct {
@@ -88,6 +111,16 @@ type ToolsCfg struct {
 	// TimeoutSec 命令总时长上限（秒）：超时 SIGKILL 整个命令进程组。
 	// 转后台不重置此计时器——后台任务同样受约束（长驻服务须脱离进程组，写法见 tools 描述）。
 	TimeoutSec int `json:"timeout_sec"`
+}
+
+// SearchCfg 能力包索引（内置 capabilities 工具）的范围与上限。
+// Roots 是可扫的根（每个根下的 meta.json 目录 = 一条能力包）；默认 <运行树>/capabilities——
+// 那是源码树里的空壳（只带 README），开箱合法但 0 条；把这里指到真实的插件容器才有色。
+// 每棵运行树的值不同（.2 与 .3 路径不一样），属"每机各配"的字段：同步代码时不互相覆盖。
+type SearchCfg struct {
+	Roots    []string `json:"roots"`
+	MaxWords int      `json:"max_words"` // 一次调用最多几组查询词（超出报错，不静默丢词）
+	Top      int      `json:"top"`       // 每组词返回前几名
 }
 
 type DoomCfg struct {
@@ -116,7 +149,7 @@ const DefaultHeartbeatPrompt = "（心跳：系统检测到你已空闲——最
 // 部署可用 config/default.json 或 OKHUMAN_DATA_DIR 环境变量覆盖）
 // KnownKeys 某配置段允许写的键（取自结构体的 json tag）。POST /config 用它拒绝打错字的键：
 // 未知键此前会被原样接受并落进 user.json，用户以为改了，其实什么都没生效
-// （2026-11-13 四方审计 E3）。别名（*_ms）在调用前已由 NormalizeTimeUnits 换算掉。
+// （2026-11-13 四方审计 E3）。旧别名（*_ms）已取消：发旧键就是未知键，直接 400（2026-12-24 主人定：不背旧包袱）。
 func KnownKeys(section string) map[string]bool {
 	out := map[string]bool{}
 	rt := reflect.TypeOf(Config{})
@@ -168,8 +201,9 @@ func Default() *Config {
 		LLM:          LLMCfg{BaseURL: "http://127.0.0.1:8080/v1", Model: "local", TimeoutSec: 300, StreamIdleSec: 120, MaxResponseBytes: 256 << 20},
 		SystemPrompt: SystemPromptCfg{Dir: "prompts"},
 		Data:         DataCfg{Dir: filepath.Join(home, ".okhuman")},
-		Context:      ContextCfg{MaxTokens: 150000, KeepRecentChars: 60000, HardTruncChars: 150000, StreamIdleSec: 90, CharsPerToken: 1.5, AttachmentTokens: 500, KeepSummaries: 5, SummaryMaxChars: 30000},
+		Context:      ContextCfg{MaxTokens: 150000, KeepRecentChars: 60000, HardTruncChars: 150000, StreamIdleSec: 90, CharsPerToken: 1.5, AttachmentTokens: 500, KeepSummaries: 5, SummaryMaxChars: 30000, StateMaxFiles: 10, StateMaxChars: 10000, SendThinkingBack: true},
 		Tools:        ToolsCfg{FgTimeoutSec: 30, ResultLimit: 10000, TimeoutSec: 600},
+		Search:       SearchCfg{Roots: []string{defaultCapabilityRoot()}, MaxWords: 10, Top: 10},
 		Doom:         DoomCfg{WarnAfter: 3},
 		Heartbeat:    HeartbeatCfg{Enabled: false, IntervalMin: 30, Prompt: DefaultHeartbeatPrompt},
 	}
@@ -179,7 +213,9 @@ func Default() *Config {
 // JSON 损坏 → 抛错（配置必须显式正确）。
 func Load(root string) (*Config, error) {
 	cfg := Default()
+	var readFiles []string
 	for _, f := range []string{"config/default.json", "config/user.json"} {
+		readFiles = append(readFiles, f)
 		p := filepath.Join(root, filepath.FromSlash(f))
 		data, err := os.ReadFile(p)
 		if err != nil {
@@ -189,12 +225,24 @@ func Load(root string) (*Config, error) {
 		if err := json.Unmarshal(data, &patch); err != nil {
 			return nil, fmt.Errorf("配置 %s 解析失败：%w", f, err)
 		}
-		for _, n := range NormalizeTimeUnits(patch) {
-			fmt.Fprintf(os.Stderr, "[config] 单位迁移：%s\n", n)
+		for _, k := range unknownFileKeys(patch) {
+			fmt.Fprintf(os.Stderr, "[config] %s 写了不可配的键：%s —— 已忽略，不会生效（手改文件不过 /config 那道闸）\n", f, k)
 		}
 		cfg = deepMergeConfig(cfg, patch)
 	}
-	migrateContext(&cfg.Context)
+	if fixed := migrateContext(&cfg.Context); len(fixed) > 0 {
+		// 手改文件不过 /config 那道闸（那里对越界值是**拒绝**）。这里只能兜回默认，但必须
+		// 说出来：不吭声地改写正是这仓一再回避的事（见上面 unknownFileKeys 那行）。
+		fmt.Fprintf(os.Stderr, "[config] %s 里的 %s 取的是退化值（0/负数在该字段没有合法读法）：已按默认兜回。手改文件不过 /config 那道闸，那里是拒绝，这里只能兜\n",
+			strings.Join(readFiles, " + "), strings.Join(fixed, ", "))
+	}
+	if cfg.Doom.WarnAfter < 2 {
+		// warn_after=0 会让 agent.isSameRunLocked 切出空切片后越界（1 = 任何第二次工具调用
+		// 都算"连续相同"）。/config 按 ≥2 拒绝，手改文件这条路在这里兜（小邻 2026-12-30）。
+		fmt.Fprintf(os.Stderr, "[config] doom.warn_after=%d 低于 2：已按默认 %d 兜回（0 会让死循环检测越界）\n",
+			cfg.Doom.WarnAfter, Default().Doom.WarnAfter)
+		cfg.Doom.WarnAfter = Default().Doom.WarnAfter
+	}
 	// 环境变量覆盖（便于临时切换 LLM 后端 / 落盘目录）
 	if v := os.Getenv("OKHUMAN_LLM_BASE_URL"); v != "" {
 		cfg.LLM.BaseURL = v
@@ -224,11 +272,24 @@ func Load(root string) (*Config, error) {
 	return cfg, nil
 }
 
+// defaultCapabilityRoot 默认能力包根 = 本二进制所在目录下的 capabilities/。
+// 用二进制位置而不是 cwd：cwd 由启动方式决定（systemd 单元、临时探针、测试各不相同），
+// 而"默认根"必须是确定的一个。取不到 exe 路径就退回相对名——根读不到会被 Check 明确报出，
+// 不静默当成"没有能力包"。
+func defaultCapabilityRoot() string {
+	exe, err := os.Executable()
+	if err != nil || exe == "" {
+		return "capabilities"
+	}
+	return filepath.Join(filepath.Dir(exe), "capabilities")
+}
+
 // StateLayerWindowProblem 跨键校验（小邻 A6 / 小黑 F5）：状态层两个上限的乘积折算是
 // **常驻**内容，超过模型窗口就是"真注册满必然装不下"——真注册满之后每轮都会做一场
 // 注定无效的压缩，请求还是超窗。两个键各自看都合法，只能在合并之后判。返回 "" = 没问题。
-// 配置里没有这两个键时按 context.NormalizeCfg 的兜底值算（0×0 会静默放过一组从没被
-// 检查过的组合，小黑 N2-B）。
+// 配置里没有这两个键时按 Default() 的默认值算（0×0 会静默放过一组从没被检查过的组合，
+// 小黑 N2-B）。默认值只写在那一处；context 侧同名默认由 internal/context/state_defaults_test.go
+// 钉着与这里一致。
 func StateLayerWindowProblem(c ContextCfg) string {
 	cpl := c.CharsPerToken
 	if cpl <= 0 {
@@ -236,62 +297,17 @@ func StateLayerWindowProblem(c ContextCfg) string {
 	}
 	files, chars := c.StateMaxFiles, c.StateMaxChars
 	if files < 1 {
-		files = 10
+		files = Default().Context.StateMaxFiles
 	}
 	if chars < 1 {
-		chars = 10000
+		chars = Default().Context.StateMaxChars
 	}
 	est, win := float64(files)*float64(chars), float64(c.MaxTokens)*cpl
 	if est <= win {
 		return ""
 	}
-	return fmt.Sprintf("context.state_max_files=%d × state_max_chars=%d 折算 %.0f 字符，超过窗口 llm.max_tokens=%d × chars_per_token=%.2f（=%.0f 字符）。状态层是常驻内容，这个组合一旦真注册满就永远装不下：请把两个上限调小。",
+	return fmt.Sprintf("context.state_max_files=%d × state_max_chars=%d 折算 %.0f 字符，超过窗口 context.max_tokens=%d × chars_per_token=%.2f（=%.0f 字符）。状态层是常驻内容，这个组合一旦真注册满就永远装不下：请把两个上限调小。",
 		files, chars, est, c.MaxTokens, cpl, win)
-}
-
-// msToSec 旧毫秒键 → 新秒键（2026-10-18：配置里所有毫秒单位统一改秒）。
-// 段 → { 旧键: 新键 }。
-var msToSec = map[string]map[string]string{
-	"llm":     {"timeout_ms": "timeout_sec", "stream_idle_ms": "stream_idle_sec"},
-	"context": {"stream_idle_ms": "stream_idle_sec"},
-	"tools":   {"fg_timeout_ms": "fg_timeout_sec", "timeout_ms": "timeout_sec"},
-}
-
-// NormalizeTimeUnits 把补丁 map 里的旧 *_ms 键换算成对应 *_sec 键（向上取整，
-// 0.5s 不会被抹成 0），并剔除旧键；返回人类可读的换算说明（调用方打日志/回给前端）。
-// 两条路都要过：Load 读 config/*.json（旧文件不改也能跑），以及 POST /config 热更新
-// （旧 webui/旧脚本发旧键不会静默落回默认值——这是单位切换最大的坑：
-// 旧 timeout_ms=300000 若被当成秒就是 3.5 天）。
-// 新旧键同时出现时以新键为准，旧键丢弃并说明。
-func NormalizeTimeUnits(patch map[string]interface{}) []string {
-	var notes []string
-	for section, keys := range msToSec {
-		sec, ok := patch[section].(map[string]interface{})
-		if !ok {
-			continue
-		}
-		for oldK, newK := range keys {
-			v, ok := sec[oldK]
-			if !ok {
-				continue
-			}
-			f, ok2 := v.(float64)
-			if !ok2 {
-				notes = append(notes, fmt.Sprintf("%s.%s 已废弃且不是数值 → 忽略", section, oldK))
-				delete(sec, oldK)
-				continue
-			}
-			converted := int(math.Ceil(f / 1000))
-			if _, has := sec[newK]; has {
-				notes = append(notes, fmt.Sprintf("%s.%s 已废弃 → 忽略（同补丁里已有 %s.%s）", section, oldK, section, newK))
-			} else {
-				sec[newK] = float64(converted)
-				notes = append(notes, fmt.Sprintf("%s.%s=%.0f（毫秒）→ %s.%s=%d（秒）", section, oldK, f, section, newK, converted))
-			}
-			delete(sec, oldK)
-		}
-	}
-	return notes
 }
 
 // IntervalMinOrDefault 空闲心跳阈值；未配或配成非正数时退回默认值。
@@ -313,7 +329,6 @@ func parseInt(s string) (int, error) {
 // DeepMerge 把 patch 深合并进 cfg（热更新 / 补丁落盘共用）。
 // 返回新 Config（不修改原对象）；patch 非对象值直接覆盖。
 func DeepMerge(cfg *Config, patch map[string]interface{}) *Config {
-	NormalizeTimeUnits(patch)
 	return deepMergeConfig(cfg, patch)
 }
 
@@ -329,8 +344,7 @@ func DeepMerge(cfg *Config, patch map[string]interface{}) *Config {
 //     静默改变生效配置（实例身份被偷成别的端口 → 重启撞端口崩死）。
 //  3. 原子写，错误如实返回（调用方必须处理，不能只说"已保存"）。
 //
-// 时间单位不在这里换算：调用方先过 DeepMerge，它对传入 patch 就地 NormalizeTimeUnits，
-// 所以到这里的键已是 *_sec。
+// 键名到这里必须已是现行的（旧 *_ms 别名已取消：它们是未知键，POST /config 直接 400）。
 func SaveUserPatch(root string, patch map[string]interface{}) error {
 	file := filepath.Join(root, "config", "user.json")
 	var cur map[string]interface{}
@@ -415,32 +429,90 @@ func cfgToMap(cfg *Config) map[string]interface{} {
 	return m
 }
 
-func applyMap(cfg *Config, m map[string]interface{}) {
+// applyMap 把合并后的 map 落回结构体。返回错误：一吞就是"别的都生效、类型不对的那一项
+// 静默留出厂默认"（2026-12-21 二轮 B1）。
+func applyMap(cfg *Config, m map[string]interface{}) error {
 	data, _ := json.Marshal(m)
-	_ = json.Unmarshal(data, cfg)
+	return json.Unmarshal(data, cfg)
 }
 
 func deepMergeConfig(base *Config, patch map[string]interface{}) *Config {
 	merged := cfgToMap(base)
 	mergeMap(merged, patch)
 	out := Default()
-	applyMap(out, merged)
+	// 类型不对的键：Go 跳过那一项继续解其余的。留一行警告，与单位迁移、跨键校验
+	// 同一个通道，不新增机制（启动侧只警告不拒载，见 Load 里的说明）。
+	if err := applyMap(out, merged); err != nil {
+		fmt.Fprintf(os.Stderr, "[config] 有一处取值类型不对，那一项按默认值处理，其余照常生效：%v\n", err)
+	}
 	return out
 }
 
-// MigrateContext context 段旧形状迁移（幂等）：
-// 旧条数键（keep_recent / t1_trigger / t1_batch / t2_trigger / char_limit）与
-// compress_thinking 已废弃；map 层清理在 Load/热更新路径完成（见 Patch 校验），
-// 此处仅兜底类型校验。
-func migrateContext(ctx *ContextCfg) {
+// unknownFileKeys 配置文件里写了不可配的键（段与键都按 KnownKeys 判）。POST /config 有 400 那道闸，
+// 手改 config/*.json 没有：写错字、或留着早已删掉的旧键（*_ms、旧条数键、compress_thinking），
+// 都会静默什么都不发生 —— 所以 Load 把它们点名出来（2026-12-24 五方 小邻）。
+func unknownFileKeys(patch map[string]interface{}) []string {
+	var out []string
+	for section, secVal := range patch {
+		kk := KnownKeys(section)
+		if len(kk) == 0 {
+			continue // 未知段与非对象段：由 deepMerge 与 /config 处理
+		}
+		sec, ok := secVal.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		for k := range sec {
+			if !kk[k] {
+				out = append(out, section+"."+k)
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// migrateContext 只兜**退化值**：0/负数在该字段没有合法读法时回填默认（0 是合法值的字段
+// 除外，如 attachment_tokens）。判据与 /config 的 numChecks 是同一条，只是那里拒绝、这里
+// 兜回默认并记一行——两条路不能各定一套标准（簇 A：小影 的 hard_trunc_chars=0 + 小邻 的 F9）。
+// 合理但偏小的值（如 state_max_chars=500）不改写：那是手改文件的人明确的意图。
+// 返回被兜掉的键名，说出去由调用方负责。
+func migrateContext(ctx *ContextCfg) (fixed []string) {
+	note := func(name string) { fixed = append(fixed, name) }
 	if ctx.MaxTokens <= 0 {
 		ctx.MaxTokens = Default().Context.MaxTokens
+		note("max_tokens")
 	}
 	if ctx.CharsPerToken <= 0 {
 		ctx.CharsPerToken = Default().Context.CharsPerToken
+		note("chars_per_token")
 	}
 	// 附件 token 成本：负数按 0（不计）处理；0 是合法值，不回填默认。
 	if ctx.AttachmentTokens < 0 {
 		ctx.AttachmentTokens = 0
+		note("attachment_tokens")
 	}
+	// 状态层两个上限：缺键或写非正数都回填 Default() 的值。这两个是**报错**口径，
+	// 0 会变成"谁都进不来"、负数同理，静默失效比报错更糟。默认值的唯一来源就是
+	// Default()——config/default.json 里不再重复这两个键。
+	if ctx.StateMaxFiles < 1 {
+		ctx.StateMaxFiles = Default().Context.StateMaxFiles
+		note("state_max_files")
+	}
+	if ctx.StateMaxChars < 1 {
+		ctx.StateMaxChars = Default().Context.StateMaxChars
+		note("state_max_chars")
+	}
+	// 保留窗与硬截断：0/负数没有合法读法（一个是"一个字符都不留"、一个是"截到 0 字符"），
+	// numChecks 也按 >0 拒绝。这两个此前两边都没兜（小影：手改一个 0 会把会话裁到只剩最后
+	// 一条——硬截断是唯一没有总结替代的裁剪路径）。
+	if ctx.KeepRecentChars < 1 {
+		ctx.KeepRecentChars = Default().Context.KeepRecentChars
+		note("keep_recent_chars")
+	}
+	if ctx.HardTruncChars < 1 {
+		ctx.HardTruncChars = Default().Context.HardTruncChars
+		note("hard_trunc_chars")
+	}
+	return fixed
 }

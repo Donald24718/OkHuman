@@ -15,12 +15,13 @@ import (
 
 func TestStatusRawTailCharsUseTheRealMeasure(t *testing.T) {
 	cfg := config.Default()
+	cfg.Server.AuthToken = testToken
 	cfg.Data.Dir = t.TempDir()
 	a := CreateAgentState(cfg, llm.NewFakeLLM([]llm.FakeStep{
 		{Type: "text", Text: "收到"},
 	}), "sys", nil, true, "")
 	st := NewAppState(cfg, t.TempDir(), a)
-	srv := httptest.NewServer(New(st, nil))
+	srv := httptest.NewServer(authAs(New(st, nil)))
 	defer srv.Close()
 
 	// 含中文：按 UTF-16 单元应 = 字面个数；按字节会 ×3；旧实现直接写死 1000。

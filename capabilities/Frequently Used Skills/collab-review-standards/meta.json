@@ -1,0 +1,7 @@
+{
+  "name": "collab-review-standards",
+  "summary": "多 agent 改生产代码时的协作与验收标准（唯一权威在本条）。母文档只做路由：起一轮改动与测试卫生→review-round.md；投票合并打tag、门禁为什么假绿→closing.md；给 peer 写出处/报告/群发（坐标、哈希、取法、计数谓词、行号会漂）→peer-reporting.md；部署到运行中的实例、跨机同步、每实例内容不进源码仓（含 DEPLOYED 部署记录）、升基线前核现网未提交的行为、换可执行与清洗手序→deploy-cross-machine.md。何时用：要动源码、要交接复核、要在报告里写出处、要把改动落到跑着的实例上。",
+  "created": "2026-12-25",
+  "updated_at": "2026-12-31",
+  "keywords": "协作标准 验收标准 收口 无反对项 反向钉桩 不会红的变异 正向控制 往返回归 roundtrip 门禁全绿 假绿 merge-tree 纯树到树 diff 出处坐标 哈希对不上 群发指人 每实例内容 身份提示词被覆盖 ETXTBSY 先rm再拷 换可执行 部署手序 旧数据清洗 版本戳 契约表 guard_table_test.go 突变没落盘 DEPLOYED 部署记录 升基线前核对 现网未提交 go:embed 改前端要重编 go version -m vcs.revision 这台跑哪版 脏树构 否定式判据 证伪 只读留下的影子 worktree prune FETCH_HEAD git cherry 假阳性 不同源血脉 删前核对 独有内容 证到内容层 改配置要不要重启 hotSections restartSections hot_sections restart_sections 署名 归属 谁写的"
+}

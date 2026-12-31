@@ -1,0 +1,31 @@
+# 本机绑定不进 git：clone/pull 永远带不走它们（RULE.md §能力与机器解耦）
+config.json
+host.md
+peer.md
+# 运行态与重资产
+data/
+__pycache__/
+*.pyc
+.claude/
+venv/
+kokoro_venv/
+models
+bin
+# 例外：vendored 库里的源码目录也可能叫 models/bin——那是源码不是运行资产。
+# voice-chat 的 speaker/speakerlab/{models,bin} 被这两行挡过，干净 checkout 起不来（小和 2026-12-27 实测 ModuleNotFoundError）。
+!**/speakerlab/models/
+!**/speakerlab/bin/
+# 各台自己的声纹注册产物（voice-chat 的 speaker/enrollments，含 .npy），不进 git
+**/speaker/enrollments/
+*.log
+*.bak*
+*.gguf
+*.ggml
+*.onnx
+*.pt
+*.so
+*.wav
+*.png
+*.jpg
+*.mp4
+*.zip

@@ -19,7 +19,7 @@ func TestPromptDirFromArgs(t *testing.T) {
 		{"空串", []string{""}, "", true},
 		{"给目录", []string{"/opt/prompts"}, "/opt/prompts", false},
 		{"相对路径按当前目录解析", []string{"prompts"}, filepath.Join("/proc-cwd-cannot-check", "x"), false}, // 只验不报错
-		{"多取第一个", []string{"/a", "/b"}, "/a", false},
+		{"多余位置参数报用法错（静默吞掉会藏住多打的参数）", []string{"/a", "/b"}, "", true},
 	}
 	for _, c := range cases {
 		got, err := promptDirFromArgs(c.args)

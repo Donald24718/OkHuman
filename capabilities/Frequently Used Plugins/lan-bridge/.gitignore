@@ -1,0 +1,5 @@
+# 编译产物与运行态不进 git（中央 .gitignore 不覆盖无扩展名的同名二进制）
+okhuman-lan-bridge
+inst-*/
+data/
+*.bak*

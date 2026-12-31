@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"okhuman/internal/types"
 )
 
 // 测试上行只走生产那条路：POST /enqueue → 等这一轮收口 → 从 /history 取正文。
@@ -134,4 +136,32 @@ func getJSONURL(srv *httptest.Server, path string, out interface{}) error {
 		return fmt.Errorf("GET %s 解码: %w（body=%s）", path, err, b)
 	}
 	return nil
+}
+
+// injectForTest 绕过已取消的外部 /inject 路由，直接完成内部附件登记和引用落盘。
+func injectForTest(t *testing.T, ap *App, parts []types.ContentPart, note string) string {
+	t.Helper()
+	id, err := ap.registerInject(parts, note)
+	if err != nil {
+		t.Fatalf("registerInject: %v", err)
+	}
+	label := "附件 " + id
+	if note != "" {
+		label = note
+	}
+	ap.state.Agent.CM().AddMessage(&types.RawEntry{Role: "user", Content: []types.ContentPart{
+		types.TextPart("[attachment] " + label),
+		types.RefPart(id),
+	}})
+	ap.settleInject(id)
+	return id
+}
+
+func mustPartForTest(t *testing.T, m map[string]interface{}) types.ContentPart {
+	t.Helper()
+	p, err := types.FromPartMap(m)
+	if err != nil {
+		t.Fatalf("FromPartMap: %v", err)
+	}
+	return p
 }

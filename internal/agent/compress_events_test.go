@@ -28,7 +28,7 @@ func compressAgent(t *testing.T) (*Agent, *ctxmgr.Manager) {
 	for i := 0; i < 8; i++ {
 		cm.AddMessage(&types.RawEntry{Role: "user", Content: strings.Repeat("记录内容", 60)})
 	}
-	return New(summaryClient{}, "系统提示", cm), cm
+	return New(summaryClient{}, cm), cm
 }
 
 func TestCompressNowWithEventsEmitsThenUnwires(t *testing.T) {
@@ -89,7 +89,7 @@ func TestStopInterruptsManualCompress(t *testing.T) {
 		cm.AddMessage(&types.RawEntry{Role: "user", Content: strings.Repeat("记录内容", 60)})
 	}
 	before := len(cm.Session().Messages)
-	a := New(stalledClient{entered}, "系统提示", cm)
+	a := New(stalledClient{entered}, cm)
 	go func() { <-entered; a.Stop() }()
 
 	detail, ok := a.CompressNowWithEvents(nil)

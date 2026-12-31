@@ -17,7 +17,7 @@ func TestMessageCharsCountsToolArgsInUTF16(t *testing.T) {
 	m := types.RawEntry{Role: "assistant", ToolCalls: []types.ToolCall{
 		{Function: types.Function{Name: name, Arguments: args}},
 	}}
-	got := messageChars(m, NewEst(1.5, 0))
+	got := messageChars(m, NewEst(1.5, 0, true))
 	want := textutil.UTF16Len(name) + textutil.UTF16Len(args)
 	if got != want {
 		t.Errorf("tool_calls 计数 = %d，期望 UTF-16 口径 %d（字节口径会是 %d）",
@@ -32,7 +32,7 @@ func TestTokenEstimatorIsJustCharsOverCpl(t *testing.T) {
 		{Function: types.Function{Name: "执行", Arguments: `{"command":"ls 中文目录"}`}},
 	}}
 	for _, cpl := range []float64{1.5, 2.0} {
-		e := NewEst(cpl, 0)
+		e := NewEst(cpl, 0, true)
 		want := int(math.Ceil(float64(messageChars(m, e)) / cpl))
 		if got := EstimateMessageTokens(m, e); got != want {
 			t.Errorf("cpl=%v 时 token=%d，期望 字符 %d / cpl = %d", cpl, got, messageChars(m, e), want)
@@ -46,7 +46,7 @@ func TestToolArgsCountedRegardlessOfRole(t *testing.T) {
 	m := types.RawEntry{Role: "tool", ToolCalls: []types.ToolCall{
 		{Function: types.Function{Name: "执行", Arguments: `{"a":"中文"}`}},
 	}}
-	if n := messageChars(m, NewEst(1.5, 0)); n != textutil.UTF16Len(`{"a":"中文"}`)+textutil.UTF16Len("执行") {
+	if n := messageChars(m, NewEst(1.5, 0, true)); n != textutil.UTF16Len(`{"a":"中文"}`)+textutil.UTF16Len("执行") {
 		t.Errorf("tool 角色的 tool_calls 未被计入：%d", n)
 	}
 }

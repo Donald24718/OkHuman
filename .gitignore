@@ -5,7 +5,10 @@
 /okhuman.bak-*
 /okhuman-stdout.log
 /node_modules/
-
-/plugins/agent-wire/agent-wire
-/plugins/agent-wire/config.json
-/plugins/agent-wire/data/
+/okhuman
+/okhuman.prev-*
+build/
+*.log
+/00*.patch
+/prompts/01-identity.md
+/DEPLOYED

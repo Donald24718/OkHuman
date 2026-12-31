@@ -1,18 +1,8 @@
 package context
 
-// 请求组装（2026-08-18）：把会话状态转成发给 LLM 的请求。
-// - 状态层快照（只在压缩后存在）→ 紧跟 system，在所有历史之前（见 state.go 语义 3）
-// - summary → 快照之后的第一条 user 消息（marker 前缀），保持 role 交替合法
-// - 孤儿 tool（无对应 assistant.tool_calls）→ 降级 user 文本
-// - inject_ref → 经全局侧车解析器换成真实 parts（compose 时读文件 + 缓存）
-//
-// 上下文注入（2026-09-11）：/inject 的 base64 parts 存侧车文件，会话只存
-// 轻量 inject_ref。本模块是唯一的"引用→真实 parts"解析点：LLM 永远看不到
-// 引用，只见真实附件；侧车写入后不可变 → 解析确定性 → KV 前缀逐 token 稳定。
-// 附件降级（2026-09-13 的"4xx 请求级降级"）已于 2026-10-18 随三级回退阶梯一并
-// 删除：触发条件写死 400/413/415 是按 llama.cpp 行为定的，换后端不成立。
-// 现在附件的剥离只有显式路径：WebUI「剥离全部注入附件」→ POST /strip-injects
-// → inject.StripSidecar 永久回写侧车（见 server.handleStripInjects）。
+// 请求组装：状态快照和历史 summaries 为 system；孤儿 tool 结果补一个 system_notice
+// 调用接成完整 pair（不再降级成 assistant 正文）。
+// inject_ref 在组装时解析；工具结果的 refs 已并入 tool content parts。
 
 import (
 	"fmt"
@@ -26,7 +16,7 @@ import (
 	"okhuman/internal/types"
 )
 
-// SummaryMarker 历史总结消息的 role:user 前缀（/history 与压缩存档共用识别）
+// SummaryMarker 历史总结的标记（组装为 system_notice 容器对，见 noticePair）
 const SummaryMarker = "[历史总结]"
 
 // coverPhrase 摘要条目里"覆盖 N 条"那一段。Count 为 0 就是没有这个数字（11-30 版落的盘
@@ -40,7 +30,7 @@ func coverPhrase(count int, format string) string {
 	return fmt.Sprintf(format, count)
 }
 
-// RenderSummary 把一条总结渲染成注入上下文的 user 消息：
+// RenderSummary 把一条总结渲染成注入上下文的容器正文：
 // 表头（第几条/覆盖条数/时间）→ 硬截断提醒（若有，放在正文之前，模型先读到）
 // → 正文 → 两条原文指针（总结文本 + 被压掉的完整存档）。
 // 正文与指针分开存：正文是唯一计量口径（见 Manager 的 summary_max_chars），
@@ -65,9 +55,6 @@ func RenderSummary(idx, total int, sm types.SummaryEntry) string {
 	return strings.Join(b, "\n")
 }
 
-// ToolResultMarker 孤儿 tool 降级 user 文本的前缀（与旧 TS 版一致，供对比）
-const ToolResultMarker = "[工具结果"
-
 // 全局注入解析器（server 包启动时 ConfigureInjectResolver；/reset 重建）。
 // 原子指针（2026-09-14 审计修：旧裸指针在 /inject 触发的压缩（读）与 /reset
 // 重建（写）并发时数据竞争）
@@ -85,24 +72,44 @@ func ClearResolverCacheEntry(id string) {
 	}
 }
 
-// ComposeMessages 会话状态 → LLM 请求（纯函数）
-func ComposeMessages(session *types.SessionState, systemPrompt string) []types.Message {
+// noticePair 合成一对发往 LLM 的 system_notice 容器（不落会话）。id 用 cstate-/csum- 前缀：
+// 不能与会话里持久登记的 sys-<n> 撞（同一请求里两套并存，严格服务端会把 result 配到同名
+// tool_call 的第一个上）；也不用 ctx- —— 那是落盘归档文件名前缀（session-records/ctx-…），
+// 摘要正文里就写着那些路径，同一载荷里两种 ctx- 会让人和模型都读混。
+func noticePair(id, kind string, content string) []types.Message {
+	return []types.Message{
+		{Role: "assistant", ToolCalls: []types.ToolCall{{ID: id, Type: "function",
+			Function: types.Function{Name: types.SystemNoticeTool, Arguments: types.SystemNoticeArgs(kind)}}}},
+		{Role: "tool", ToolCallID: &id, Content: types.Content(content)},
+	}
+}
+
+// ComposeMessages 会话状态 → LLM 请求（纯函数）。sendThinkingBack=false 时历史 assistant 的
+// reasoning_content 不进载荷（会话记录里仍在）；判据全在 config.ContextCfg.SendThinkingBack。
+func ComposeMessages(session *types.SessionState, systemPrompt string, sendThinkingBack bool) []types.Message {
 	// 孤儿 tool 判定：tool_call_id 不在任何 assistant.tool_calls 里
 	callIds := map[string]bool{}
 	for i := range session.Messages {
+		if session.Messages[i].Role != "assistant" {
+			continue // 上面写的就是 assistant.tool_calls；别的 role 上挂 ToolCalls 不算数（二轮 D-3）
+		}
 		for _, tc := range session.Messages[i].ToolCalls {
 			callIds[tc.ID] = true
 		}
 	}
+	// 整个载荷里 role=system 只有这一条：严格的 chat template（qwen3.8 一族载的
+	// chat_template.jinja）对第二条 system 直接抛 "System message must be at the beginning"
+	// （2026-12-25 小影在 .3:8081 上 400）。其余注入内容一律走 system_notice 容器对。
 	out := []types.Message{{Role: "system", Content: systemPrompt}}
 	// 状态层快照（只在压缩后存在）插在**全部历史之前**。正文自带 StateMarker 前缀，
 	// 压缩输入按该前缀排除它。注册后未经压缩的状态项不走这里 —— 那时它们是消息流里
 	// 的增量项（见 state.go），位置就是发生时刻。
 	if session.StateSnapshot != "" {
-		out = append(out, types.Message{Role: "user", Content: session.StateSnapshot})
+		out = append(out, noticePair("cstate-0", types.NoticeState, session.StateSnapshot)...)
 	}
 	for i, sm := range session.Summaries {
-		out = append(out, types.Message{Role: "user", Content: RenderSummary(i, len(session.Summaries), sm)})
+		out = append(out, noticePair(fmt.Sprintf("csum-%d", i+1), types.NoticeSummary,
+			RenderSummary(i, len(session.Summaries), sm))...)
 	}
 	for _, e := range session.Messages {
 		if e.Role == "tool" {
@@ -111,30 +118,69 @@ func ComposeMessages(session *types.SessionState, systemPrompt string) []types.M
 				tcid = *e.ToolCallID
 			}
 			if callIds[tcid] {
-				out = append(out, types.Message{Role: "tool", ToolCallID: &tcid, Content: e.Content})
-			} else {
-				// 孤儿 tool → 降级 user 文本，保证 role 交替合法
-				label := tcid
-				if label == "" {
-					label = "unknown"
+				content := e.Content
+				if parts := types.AsParts(content); parts != nil {
+					content = resolveContentParts(parts)
 				}
-				out = append(out, types.Message{Role: "user", Content: fmt.Sprintf("%s %s]\n%s", ToolResultMarker, label, types.AsString(e.Content))})
+				out = append(out, types.Message{Role: "tool", ToolCallID: &tcid, Content: content})
+			} else {
+				// 裁窗切散的孤儿结果：补一个 system_notice 调用把它接成完整 pair（复用
+				// result 自带的 tool_call_id，不消耗 sys-* 计数）。协议不破，也不再需要
+				// "孤儿降级成 assistant 正文"这条特殊路径。
+				content := e.Content
+				if parts := types.AsParts(content); parts != nil {
+					content = resolveContentParts(parts)
+				}
+				out = append(out,
+					types.Message{Role: "assistant", ToolCalls: []types.ToolCall{{ID: tcid, Type: "function",
+						Function: types.Function{Name: types.SystemNoticeTool, Arguments: types.SystemNoticeArgs(types.NoticeOrphan)}}}},
+					types.Message{Role: "tool", ToolCallID: &tcid, Content: content})
 			}
-		} else {
-			m := types.Message{Role: e.Role, Content: e.Content}
-			if parts := types.AsParts(e.Content); parts != nil {
-				m.Content = resolveContentParts(parts)
-			}
-			if e.Role == "assistant" && len(e.ToolCalls) > 0 {
-				m.ToolCalls = e.ToolCalls
-			}
-			if e.Role == "assistant" && e.ReasoningContent != nil {
-				m.ReasoningContent = e.ReasoningContent
-			}
-			out = append(out, m)
+			continue
 		}
+		content := e.Content
+		if parts := types.AsParts(content); parts != nil {
+			content = resolveContentParts(parts)
+		}
+		m := types.Message{Role: e.Role, Content: content}
+		if e.Role == "assistant" && len(e.ToolCalls) > 0 {
+			m.ToolCalls = e.ToolCalls
+		}
+		if e.Role == "assistant" && e.ReasoningContent != nil && sendThinkingBack {
+			m.ReasoningContent = e.ReasoningContent
+		}
+		out = append(out, m)
 	}
+	// 严格的 chat template（qwen 一族载的 chat_template.jinja：
+	// raise_exception('No user query found in messages.')）要求请求里至少有一条 user 轮，
+	// 有些变体还要求第一条非 system 的就是 user。被注入驱动的会话里可能一条 user 都没有
+	// （别人的派活、心跳、后台通知都成 system_notice 容器对），压缩完就成了 400
+	// invalid_prompt（2026-12-26 副本实例上撞到；同族另一条：第二条 system 会抛
+	// "System message must be at the beginning"，2026-12-25 已治）。
+	// 做法：**无条件**紧跟 system 插一条形状占位（主人定的）。不判断"有没有 user"——
+	// 那个条件本身是复杂度，而无条件插让每次载荷的开头完全一致（前缀缓存稳定，
+	// 也不会出现"某轮突然出现一条 user"的另一种奇怪）。
+	// 代价：每份载荷多一条 user，内容是一个句点（一个 token）；换实例的那一刻前缀变了，会重算一次。
+	// **不**把注入项改成 user 角色：那会把"只遵循 user 的指令"这条边界糊掉。
+	out = insertAt(out, 1, types.Message{Role: "user", Content: types.Content(ShapeOnlyUserPlaceholder)})
 	return out
+}
+
+// ShapeOnlyUserPlaceholder：紧跟 system 的那条形状占位。主人 2026-12-30 定：**就是一个句点**。
+// 原来那条自述句（"这一条是系统补的形状占位…不含任何指令，也不必回应"）约 40 token，
+// 每份载荷都要带；它解释的是实现细节，模型不需要。主人自己起会话用的也是单个句点（故意的）。
+// 仍然只说形状、不对会话内容作任何断言（"至今没有用户消息""按你正在做的事继续"这类
+// 会把模型往额外结论上带——主人 2026-12-26 否掉过）。
+const ShapeOnlyUserPlaceholder = "."
+
+func insertAt(msgs []types.Message, i int, m types.Message) []types.Message {
+	if i > len(msgs) {
+		i = len(msgs)
+	}
+	out := make([]types.Message, 0, len(msgs)+1)
+	out = append(out, msgs[:i]...)
+	out = append(out, m)
+	return append(out, msgs[i:]...)
 }
 
 // resolveContentParts 把 content parts 里的 inject_ref 解析成真实 parts（带缓存）。
@@ -165,17 +211,21 @@ func resolveContentParts(parts []types.ContentPart) []types.ContentPart {
 type Est struct {
 	Cpl          float64
 	AttachTokens int
+	// SendThinkingBack：与载荷同口径的开关，取 context.send_thinking_back。false 时思考不进
+	// 载荷，也就不计入这里的字符数——这把尺子量的必须是"实际发出去多少"。
+	SendThinkingBack bool
 }
 
-// NewEst 从配置造估算口径（cpl<=0 退回 1.5，负附件按 0）。
-func NewEst(cpl float64, attachTokens int) Est {
+// NewEst 从配置造估算口径（cpl<=0 退回 1.5，负附件按 0）。sendThinkingBack 必须从配置传进来：
+// 关了回传还按思考计费，就是压缩提前触发 + /status 的 msg_chars 说谎，两头都偏。
+func NewEst(cpl float64, attachTokens int, sendThinkingBack bool) Est {
 	if cpl <= 0 {
 		cpl = 1.5
 	}
 	if attachTokens < 0 {
 		attachTokens = 0
 	}
-	return Est{Cpl: cpl, AttachTokens: attachTokens}
+	return Est{Cpl: cpl, AttachTokens: attachTokens, SendThinkingBack: sendThinkingBack}
 }
 
 // attachChars 一个非文本 part 折算成多少字符。
@@ -199,7 +249,8 @@ func contentChars(c types.Content, e Est) int {
 	return n
 }
 
-// MessageChars 单条消息的字符数——对外也只这一把尺子。
+// MessageChars 单条消息的字符数——对外也只这一把尺子。口径＝**实际发出去的载荷**：
+// 不回传的思考不计（开关在 Est 上，来自 context.send_thinking_back）。
 // 曾经展示层（/status 的 raw_tail）自己另算一遍、附件按写死的 1000 字符计，
 // 而这里按配置 context.attachment_tokens 换算：同一次响应里两个数就漂移了
 // （2026-11-12 审查）。要字符数就调这个，别再在调用方拼一遍。
@@ -211,7 +262,8 @@ func messageChars(m types.RawEntry, e Est) int {
 	for _, tc := range m.ToolCalls {
 		n += textutil.UTF16Len(tc.Function.Name) + textutil.UTF16Len(tc.Function.Arguments)
 	}
-	if m.ReasoningContent != nil {
+	// 只在回传时才计思考：context.send_thinking_back=false 时它不进载荷，计进来就是虚高。
+	if m.ReasoningContent != nil && e.SendThinkingBack {
 		n += textutil.UTF16Len(*m.ReasoningContent)
 	}
 	return n
@@ -245,11 +297,8 @@ func EstimateTokens(text string, cpl float64) int {
 // 四方审查发现）：两条路径已经漂移，压缩预算循环走的那条会把中文参数多算 3 倍。
 // 现在非 assistant 却带 tool_calls 的条目也会被计入 —— 宁可多算也不少算。
 func EstimateMessageTokens(m types.RawEntry, e Est) int {
-	cpl := e.Cpl
-	if cpl <= 0 {
-		cpl = 1.5
-	}
-	return int(math.Ceil(float64(messageChars(m, e)) / cpl))
+	// cpl 已由 NewEst 归一（全仓没有第二个构造 Est 的地方），这里不再兜底。
+	return int(math.Ceil(float64(messageChars(m, e)) / e.Cpl))
 }
 
 // ContextStats /health 的上下文统计
@@ -288,8 +337,8 @@ type ContextStats struct {
 }
 
 // ContextStatsOf 会话状态 → /health 统计
-func ContextStatsOf(session *types.SessionState, cpl float64, attachTokens int, keepSummaries, summaryMaxChars int) ContextStats {
-	est := NewEst(cpl, attachTokens)
+func ContextStatsOf(session *types.SessionState, cpl float64, attachTokens int, sendThinkingBack bool, keepSummaries, summaryMaxChars int) ContextStats {
+	est := NewEst(cpl, attachTokens, sendThinkingBack)
 	msgTokens := 0
 	msgChars := 0
 	for _, e := range session.Messages {
@@ -310,6 +359,10 @@ func ContextStatsOf(session *types.SessionState, cpl float64, attachTokens int, 
 	}
 	// 快照也在上下文里，TotalTokens 不带它就是虚低（小影 A6）。它既不是消息也不是摘要，
 	// 所以只进总数，不并进 MsgTokens / SummaryTokens 任何一项。
+	// 口径（小邻 F3 一轮写死）：TotalTokens = 会话内容三项之和，**不是真实载荷**——不含系统
+	// 提示词、[生命] 动态块、工具声明与各类容器。判断"该不该压"用的是 Manager.estimateTotalLocked
+	// （含系统提示词并补实测缺口），两个数不同是有意的，别当同一个数读。把系统提示词与缺口也
+	// 报进 /health 要动 server 侧的调用，下一轮。
 	snapChars := textutil.UTF16Len(session.StateSnapshot)
 	snapTokens := EstimateTokens(session.StateSnapshot, cpl)
 	stateItems, itemChars, itemTokens := 0, 0, 0

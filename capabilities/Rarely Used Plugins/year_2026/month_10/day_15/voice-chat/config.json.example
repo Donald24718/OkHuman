@@ -1,0 +1,18 @@
+{
+  "_说明": "本机绑定（config.json 实际值不进 git，见本目录 config.json；本文件只列必填键与填的是哪类东西）",
+  "okhuman_url": "<对话目标 OkHuman 实例的完整 URL（要带显式端口）>",
+  "tts_dir": "<tts 条目目录绝对路径（用它的 venv/bin/python 与 serve.py；若与 asr 同在同一语料树、且位于 Frequently 或 Rarely Used Plugins 子树下，可留空走向上查找）>",
+  "asr_url": "<asr 服务基址 URL（本机回环，端口在 asr 条目 config.json）>",
+  "gate_url": "<声纹门控服务基址 URL（本插件 speaker/ 提供，绑定回环）>",
+  "webui_port": "<控制台 WebUI 监听端口>",
+  "data_root": "<OkHuman 数据目录根（令牌现取 <根>/okhuman-<端口>/auth-token）>",
+  "gate_threshold": "<声纹余弦阈值（数字；嫌别人混进来调高，嫌自己被拦调低）>",
+  "mic": "<ffmpeg alsa 输入设备名>",
+  "speaker": "<aplay 输出设备名>",
+  "max_reply_chars": "<回复超此字数截断朗读（数字）>",
+  "kokoro_voice": "<TTS 音色名（音色列表见 tts-and-tse.md）>",
+  "instances": [
+    { "wake_word": "<唤醒词（也是播报前缀名）>", "url": "<对应实例完整 URL>" },
+    { "wake_word": "<唤醒词>", "url": "<对应实例完整 URL>" }
+  ]
+}

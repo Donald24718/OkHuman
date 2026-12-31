@@ -1,8 +1,8 @@
 name: release
 
-# 打 tag（v*）或手动触发 → 交叉编译 → 打包成带 webui/prompts/config 的 tar.gz → 发 Release。
-# 注意：主程序从磁盘读 webui/index.html（无 go:embed），单二进制跑不起来，
-# 所以发布物必须是含目录的包，不能只上传裸二进制。
+# 打 tag（v*）或手动触发 → 交叉编译 → 打包成带 prompts/config/capabilities 的 tar.gz → 发 Release。
+# webui 已 go:embed 进二进制，包里不必再带；prompts（身份与规则）、config（默认配置）、
+# capabilities（默认能力根，开箱即合法）仍要带——缺了实例能起，但没身份、没能力。
 
 on:
   push:
@@ -34,7 +34,7 @@ jobs:
 
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.24"   # go.mod 要求
+          go-version-file: go.mod   # 版本以 go.mod 为准，别在 workflow 里另写一遍
 
       - name: vet & test
         # 测试跑在 runner 本机架构（GOOS/GOARCH 交叉时测试无意义，先清掉）
@@ -53,8 +53,8 @@ jobs:
           mkdir -p dist/"$NAME"
           go build -trimpath -ldflags "-s -w" -o dist/"$NAME"/okhuman .
 
-          # 运行期必需：webui（静态页）、prompts（系统提示词）、config（默认配置）
-          cp -r webui prompts config dist/"$NAME"/
+          # 运行期需要：prompts（系统提示词）、config（默认配置）、capabilities（能力包默认根）
+          cp -r prompts config capabilities dist/"$NAME"/
           # 实值配置不入库也不入包，只带模板
           rm -f dist/"$NAME"/config/user.json
           cp README.md LICENSE dist/"$NAME"/ 2>/dev/null || cp README.md dist/"$NAME"/

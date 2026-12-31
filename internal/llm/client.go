@@ -27,10 +27,11 @@ type ClientConfig struct {
 	BaseURL   string
 	Model     string
 	APIKey    string
-	TimeoutMS int // 整体请求超时（complete 非流式用；流式另有空闲超时）
+	TimeoutMS int // 流式空闲超时的**下限**：实际空闲超时 = max(本值, 10 分钟)（见 idleFallback）。
+	// 它不再是"整体请求超时"——非流式 Complete 已于 2026-11-12 删除（types.go:10）。
 	// StreamIdleMS 主循环流式空闲超时（2026-10-18 A5，来自 llm.stream_idle_sec）：
 	// CompleteStream 传 idleMs=0 时用这个值；**未配置或 ≤0 时仍回落到 max(llm.timeout_sec, 10 分钟)**
-	// （见 idleFallback）。default.json 不含 stream_idle_sec，所以回落就是默认生效路径。。
+	// （见 idleFallback）。default.json 不含 stream_idle_sec，所以回落就是默认生效路径。
 	StreamIdleMS int
 	// MaxResponseBytes 单次响应总量上限（字节，0 → DefaultMaxResponseBytes）
 	MaxResponseBytes int64
@@ -47,6 +48,9 @@ type OpenAiClient struct {
 func (c *OpenAiClient) SetLogger(fn func(string)) { c.logf = fn }
 
 func NewOpenAiClient(cfg ClientConfig) *OpenAiClient {
+	// 尾斜杠会拼出 //chat/completions（多数后端容忍，严格代理 404）：在入口剪一次，
+	// 不每次请求补（2026-12-21 二轮 B2）。
+	cfg.BaseURL = strings.TrimRight(cfg.BaseURL, "/")
 	return &OpenAiClient{cfg: cfg, http: &http.Client{}}
 }
 
@@ -116,8 +120,6 @@ func (c *OpenAiClient) maxRespBytes() int64 {
 // 附件处置由人显式做（POST /strip-injects 永久回写侧车）。Status 字段保留——
 // 排障要看状态码，但已没有任何按状态码分支的控制流。
 
-// HTTPError LLM 返回非 2xx。Error() 串格式 "LLM <status>: <body前500>"
-// （与 TS 版一致，日志口径不变）
 // MalformedStreamError 流式响应里畸形帧过多（2026-10-18 复查修 2）：少量畸形帧
 // （代理截断、半行、非标准实现）记日志 + 计数后继续；多到这个量级说明上游在持续
 // 吐我们读不懂的东西，继续跑只会得到一条"少了不知道多少"的回复 → 明确报错。
@@ -142,6 +144,8 @@ func snippetForLog(s string) string {
 	return s
 }
 
+// HTTPError LLM 返回非 2xx。Error() 串格式 "LLM <status>: <body前500>"
+// （与 TS 版一致，日志口径不变）
 type HTTPError struct {
 	Status int
 	Body   string
@@ -156,7 +160,7 @@ func (e *HTTPError) Error() string {
 }
 
 // IdleTimeoutError 流式空闲超时（无 wire 字节超过 idleMs，含 ": ping" 注释帧）。
-// 压缩路径据此重试（最多 3 次），3 次仍无响应 → 硬截断兜底。
+// 压缩路径据此重试（最多 5 次），5 次仍无响应 → 硬截断兜底。
 type IdleTimeoutError struct {
 	IdleMS int
 	Cause  error
@@ -166,21 +170,56 @@ func (e *IdleTimeoutError) Error() string {
 	return fmt.Sprintf("LLM 流式空闲超时（%dms 无 wire 字节）：%v", e.IdleMS, e.Cause)
 }
 
+// NotStreamError HTTP 200，但响应不是一条我们能读的流（2026-12-30 六项之 3）。
+// 触发的形状：网关/代理把上游的 HTML 错误页或普通 JSON 挂在 200 上、空 body、只有注释帧。
+// 旧行为：一帧都不认识也不报错，照常返回一个空 Response → agent 把它当"无工具的正常
+// 回复"收笔，会话里留下一条空 assistant，人只看到"它没说话"，日志里什么都没有。
+type NotStreamError struct {
+	ContentType string
+	Bytes       int    // 读到/预览到的字节数
+	Snippet     string // 响应体前一小段（代理的错误页通常就在这儿）
+}
+
+func (e *NotStreamError) Error() string {
+	return fmt.Sprintf("LLM 返回 200，但不是可读的流式响应（content-type=%q，读到 %d 字节：%s）→ 本轮终止",
+		e.ContentType, e.Bytes, e.Snippet)
+}
+
 // ---------- 请求体组装 ----------
+
+// wireToolParams / wireToolFunction 工具声明在 wire 上的形状（2026-12-30 六项之 5）：
+// 与 types.ToolSpec 字段同名同序，只改一件事——required 为空时整键省略，而不是
+// "required": null（OpenAI schema 里这个键的值必须是数组；null 是把内部零值直接序列化
+// 出去的形状，system_notice 每条声明都带着它）。
+// types.ToolSpec 的 tag 不动：它是 llm / context / persist / 测试共用的类型，改 tag 会
+// 连带改到别的序列化点。规范化只在发请求这一处做。字段顺序照原样 = 除删掉的
+// "required":null 那一段外，工具声明逐字节不变（那一段本来就不该占着上游的前缀）。
+type wireToolParams struct {
+	Type       string                 `json:"type"`
+	Properties map[string]interface{} `json:"properties"`
+	Required   []string               `json:"required,omitempty"`
+}
+
+type wireToolFunction struct {
+	Name        string         `json:"name"`
+	Description string         `json:"description"`
+	Parameters  wireToolParams `json:"parameters"`
+}
 
 func wrapTools(tools []types.ToolSpec) []map[string]interface{} {
 	out := make([]map[string]interface{}, 0, len(tools))
 	for _, t := range tools {
-		out = append(out, map[string]interface{}{"type": "function", "function": t})
+		out = append(out, map[string]interface{}{"type": "function", "function": wireToolFunction{
+			Name:        t.Name,
+			Description: t.Description,
+			Parameters:  wireToolParams{Type: t.Parameters.Type, Properties: t.Parameters.Properties, Required: t.Parameters.Required},
+		}})
 	}
 	return out
 }
 
-// buildBody 组装请求体。kw 是请求级 chat_template_kwargs（nil = 不带）：
-// 这个引擎的 qwen4 模板只认 enable_thinking / reasoning_effort 这类键，
-// serve/qwen4_dialect.py:template_kwargs 会把 {"enable_thinking":false} 规范化成
-// 关闭思考，serve.py 还把非思考请求路由到单趟循环（loop_passes=1）——省的是真时间。
-func (c *OpenAiClient) buildBody(messages []types.Message, tools []types.ToolSpec, stream bool, kw map[string]interface{}) ([]byte, error) {
+// buildBody 组装请求体；压缩轮与主循环同用 tool_choice="auto"，复用前缀。
+func (c *OpenAiClient) buildBody(messages []types.Message, tools []types.ToolSpec, stream bool) ([]byte, error) {
 	body := map[string]interface{}{
 		"model":    c.cfg.Model,
 		"messages": messages,
@@ -192,9 +231,6 @@ func (c *OpenAiClient) buildBody(messages []types.Message, tools []types.ToolSpe
 	if len(tools) > 0 {
 		body["tools"] = wrapTools(tools)
 		body["tool_choice"] = "auto"
-	}
-	if len(kw) > 0 {
-		body["chat_template_kwargs"] = kw
 	}
 	return json.Marshal(body)
 }
@@ -287,6 +323,57 @@ type tcBuilder struct {
 	Args string
 }
 
+// ---------- 空闲看门狗（2026-12-30 六项之 4） ----------
+
+// idleWatchdog 「无 wire 字节超过 idleTimeout」的判定。
+//
+// 旧实现只有一个"是否超时"标志，每收到数据就 Stop 掉旧定时器再建一个新的。Stop 返回 false
+// 意味着回调已经在跑——它照样会写标志并 cancel，于是"刚收到数据的请求"被判成空闲超时
+// （真机上是间歇性的 IdleTimeoutError，压缩路径还会为它白重试一轮）。
+// 换代之后只有"当前这一代"的到期才算数：arm 递增代号，回调里代号不匹配就作废；
+// 匹配则把这一代消耗掉（CAS），见 expire。
+type idleWatchdog struct {
+	timeout time.Duration
+	gen     atomic.Uint64
+	fired   atomic.Bool
+	timer   *time.Timer
+}
+
+// arm 重新计时，返回这一代的代号。fire 只在这一代到期、且期间没有新的 arm 时被调一次。
+func (w *idleWatchdog) arm(fire func()) uint64 {
+	gen := w.gen.Add(1)
+	if w.timer != nil {
+		w.timer.Stop()
+	}
+	w.timer = time.AfterFunc(w.timeout, func() { w.expire(gen, fire) })
+	return gen
+}
+
+// expire 定时器到期时的判定，拆出来是因为真机上"到期"与"数据到达"就在这一瞬竞争，
+// 而那个窗口在集成测试里按 ms 都撞不上（旧实现没有这一层判定，撞上了就误报）。
+//
+// 判定用 CAS 不用 Load 比对：匹配即**消耗**这一代，同一个代号第二次到期也不算数（两条
+// 回调同时在跑时只有一条能定性）。代号只往前（arm 的 Add(1) 与这里的 +1 都只增），
+// 所以不存在"绕回同一个值"的误配。热路径（每读一行 SSE 一次 arm）不为此加锁。
+//
+// CAS 之后到达的数据不救：那一代已经超时。CAS 成功到 fire() 之间不再给"其实有数据到了"
+// 留窗口——真走到那一步，定时器是空闲窗口真的走完才响的，cancel 是正确行为不是误伤
+// （残余窗口是 小影 2026-12-30 交叉复核第 3 条指出的；这里选边界，不选锁）。
+func (w *idleWatchdog) expire(gen uint64, fire func()) bool {
+	if !w.gen.CompareAndSwap(gen, gen+1) {
+		return false // 期间已 arm 过（或这一代已被消耗）= 这一代的到期作废
+	}
+	w.fired.Store(true)
+	fire()
+	return true
+}
+
+func (w *idleWatchdog) stop() {
+	if w.timer != nil {
+		w.timer.Stop()
+	}
+}
+
 // idleFallback idleMs=0（主循环）时的空闲超时口径：
 // 优先 llm.stream_idle_sec（配置，WebUI 可改）；未配/非正 → 旧行为 max(timeout_ms, 10min)。
 func (c *OpenAiClient) idleFallback() time.Duration {
@@ -296,23 +383,17 @@ func (c *OpenAiClient) idleFallback() time.Duration {
 	return time.Duration(math.Max(float64(c.cfg.TimeoutMS), 600000)) * time.Millisecond
 }
 
-// CompleteStreamNoThinking 见 llm.NoThinkStreamer：请求带 enable_thinking=false，
-// 并且**不带工具**（压缩轮的输入里不该有任何可模仿的工具形状）。
-func (c *OpenAiClient) CompleteStreamNoThinking(ctx context.Context, messages []types.Message, onDelta func(types.Delta), idleMs int) (*types.Response, error) {
-	return c.stream(ctx, messages, nil, map[string]interface{}{"enable_thinking": false}, onDelta, idleMs)
-}
-
 func (c *OpenAiClient) CompleteStream(ctx context.Context, messages []types.Message, tools []types.ToolSpec, onDelta func(types.Delta), idleMs int) (*types.Response, error) {
-	return c.stream(ctx, messages, tools, nil, onDelta, idleMs)
+	return c.stream(ctx, messages, tools, onDelta, idleMs)
 }
 
-func (c *OpenAiClient) stream(ctx context.Context, messages []types.Message, tools []types.ToolSpec, kw map[string]interface{}, onDelta func(types.Delta), idleMs int) (*types.Response, error) {
+func (c *OpenAiClient) stream(ctx context.Context, messages []types.Message, tools []types.ToolSpec, onDelta func(types.Delta), idleMs int) (*types.Response, error) {
 	// 测试里发现的真隐患：processFrame 无条件调 onDelta，调用方传 nil 就 panic
 	//（生产里 agent 总传闭包所以没炸过）。归一化一次，下游不必处处防。
 	if onDelta == nil {
 		onDelta = func(types.Delta) {}
 	}
-	data, err := c.buildBody(messages, tools, true, kw)
+	data, err := c.buildBody(messages, tools, true)
 	if err != nil {
 		return nil, err
 	}
@@ -323,26 +404,12 @@ func (c *OpenAiClient) stream(ctx context.Context, messages []types.Message, too
 	if idleMs == 0 {
 		idleTimeout = c.idleFallback()
 	}
-	// /stop（父 ctx）与空闲超时（idleTimer）两路独立 cancel 源
+	// /stop（父 ctx）与空闲超时（看门狗）两路独立 cancel 源
 	reqCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	var idleFired int32
-	var idleTimer *time.Timer
-	resetIdle := func() {
-		if idleTimer != nil {
-			idleTimer.Stop()
-		}
-		idleTimer = time.AfterFunc(idleTimeout, func() {
-			atomic.StoreInt32(&idleFired, 1)
-			cancel()
-		})
-	}
-	resetIdle()
-	defer func() {
-		if idleTimer != nil {
-			idleTimer.Stop()
-		}
-	}()
+	idle := &idleWatchdog{timeout: idleTimeout}
+	idle.arm(cancel)
+	defer idle.stop()
 
 	req, err := c.newReq(reqCtx, data)
 	if err != nil {
@@ -350,7 +417,7 @@ func (c *OpenAiClient) stream(ctx context.Context, messages []types.Message, too
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		if atomic.LoadInt32(&idleFired) == 1 {
+		if idle.fired.Load() {
 			return nil, &IdleTimeoutError{IdleMS: int(idleTimeout / time.Millisecond), Cause: err}
 		}
 		return nil, err
@@ -360,25 +427,38 @@ func (c *OpenAiClient) stream(ctx context.Context, messages []types.Message, too
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 10000))
 		return nil, &HTTPError{Status: resp.StatusCode, Body: string(b)}
 	}
+	// 200 但 content-type 不是 event-stream = 网关把上游的错误页/普通 JSON 原样递过来了。
+	// 先在这儿拦一道：只靠下面的零帧判定，错误里就看不出是代理在骗人（content-type 缺省
+	// 时不在这儿拦，落到零帧判定——真有服务器不写这个头）。
+	if ct := resp.Header.Get("content-type"); ct != "" && !strings.Contains(ct, "text/event-stream") {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 2000))
+		return nil, &NotStreamError{ContentType: ct, Bytes: len(b), Snippet: snippetForLog(strings.TrimSpace(string(b)))}
+	}
 
 	content := ""
 	reasoning := ""
+	dataFrames := 0 // 认下来的帧数（含 [DONE]）：一条都没有 = 200 后面不是我们能读的流
 	badFrames, badBytes := 0, 0
 	finishReason := new(string)
 	usage := types.Usage{}
 	tcAcc := map[int]*tcBuilder{}
 	var tcOrder []int
 
-	br := bufio.NewReaderSize(&cappedReader{r: resp.Body, max: c.maxRespBytes()}, 1<<16)
+	cr := &cappedReader{r: resp.Body, max: c.maxRespBytes()}
+	br := bufio.NewReaderSize(cr, 1<<16)
 	for {
 		line, rerr := br.ReadString('\n')
 		if n := len(line); n > 0 {
-			resetIdle() // 有数据 = 活动，重置空闲计时（长生成不被绝对超时杀）
+			idle.arm(cancel) // 有数据 = 活动，重置空闲计时（长生成不被绝对超时杀）
 			if strings.HasPrefix(line, "data:") {
 				payload := strings.TrimSpace(line[5:])
-				if payload != "[DONE]" && payload != "" {
+				if payload == "[DONE]" {
+					dataFrames++ // 流结束标志：认得它，这条 200 就确实是流式协议
+				} else if payload != "" {
 					var f sseFrame
 					if json.Unmarshal([]byte(payload), &f) == nil {
+						dataFrames++ // 解析成功的 data 帧同样计数：上游不发 [DONE] 的合法流（SSE 不要求
+						// 终止符）不能落进零帧判定——否则帧全解析、delta 已推，整条响应却判成协议错
 						c.processFrame(&f, &content, &reasoning, finishReason, &usage, tcAcc, &tcOrder, onDelta)
 						if len(tcAcc) > maxToolCallSlots {
 							return nil, &ResponseTooLargeError{LimitBytes: maxToolCallSlots,
@@ -406,11 +486,21 @@ func (c *OpenAiClient) stream(ctx context.Context, messages []types.Message, too
 			break
 		}
 		if rerr != nil {
-			if atomic.LoadInt32(&idleFired) == 1 {
+			if idle.fired.Load() {
 				return nil, &IdleTimeoutError{IdleMS: int(idleTimeout / time.Millisecond), Cause: rerr}
 			}
 			return nil, rerr
 		}
+	}
+
+	// 200 后面一帧都没认下来 → 这不是我们能读的响应，不能当空回复收笔（六项之 3）。
+	// data: 行有形状但全解析不出来 = 上游在吐我们读不懂的内容，走 MalformedStreamError
+	// （与"畸形帧过多"是同一句话）；连 data: 行都没有 = NotStreamError。
+	if dataFrames == 0 {
+		if badFrames > 0 {
+			return nil, &MalformedStreamError{Count: badFrames, Bytes: badBytes}
+		}
+		return nil, &NotStreamError{ContentType: resp.Header.Get("content-type"), Bytes: int(cr.n)}
 	}
 
 	toolCalls := make([]types.ToolCall, 0, len(tcOrder))
@@ -439,6 +529,17 @@ func (c *OpenAiClient) stream(ctx context.Context, messages []types.Message, too
 	}
 	if reasoning != "" {
 		respOut.ReasoningContent = &reasoning
+	}
+	if c.logf != nil {
+		// 明细只列前 malformedLogLimit 条，这里补一条总数：超上限后不然无从知道一共丢了多少。
+		if badFrames > malformedLogLimit {
+			c.logf(fmt.Sprintf("[llm] 本次流式响应畸形帧共 %d 条（明细只列前 %d 条）：内容可能有缺", badFrames, malformedLogLimit))
+		}
+		// 不写"回复"：同一条 stream 也服务压缩与摘要（见 context/compress.go），那时被截的是
+		// 摘要草稿——只陈述事实，不猜是哪次调用。不记的话它看起来就像"模型突然收笔"。
+		if finishReason != nil && *finishReason == "length" {
+			c.logf("[llm] 本次流式响应被 max_tokens 截断（finish_reason=length）：这条输出没说完")
+		}
 	}
 	return respOut, nil
 }

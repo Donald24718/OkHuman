@@ -56,7 +56,7 @@ func CreateAgentState(cfg *config.Config, client llm.LlmClient, systemPrompt str
 	a.CfgRef.Store(cfg)
 	a.SessionNo.Store(1)
 	cm := makeCm(a)
-	a.rt.Store(&agentRuntime{CM: cm, Agent: agent.New(client, systemPrompt, cm), BG: background.NewOrchestrator()})
+	a.rt.Store(&agentRuntime{CM: cm, Agent: agent.New(client, cm), BG: background.NewOrchestrator()})
 	return a
 }
 
@@ -86,8 +86,6 @@ type AgentState struct {
 	DoomLog        []DoomLogEntry
 }
 
-// Cfg 当前配置（COW 读：拿到的是不可变对象，无需再锁）
-
 // AppState 单实例服务状态
 type AppState struct {
 	Root      string // 项目根（webui 静态文件 / config/user.json 落盘用）
@@ -110,8 +108,8 @@ type AppState struct {
 	InjectSeq  int
 	Injects    []InjectInfo
 	// injectInFlight 标记"已分配 ID、还没写进会话"的注入。清扫判据是"会话里已无引用"，
-	// 对正在飞的那条必然为真——并发 /inject 会互相把它扫掉（2026-11-13 第四轮 A2：
-	// 12 路并发实测一条不剩）。字段由 state.mu 保护。
+	// 对正在飞的那条必然为真——这是对并发登记的防御（历史：12 路 /inject 并发实测一条不剩，2026-11-13 A2；该端点已删）。
+	// 字段由 state.mu 保护。
 	injectInFlight map[string]bool
 
 	// Log 落盘日志回调（main 注入 persist.Log）。2026-10-18 健壮性修 D：server 层
@@ -121,12 +119,8 @@ type AppState struct {
 	Log func(string)
 }
 
-// logf 落盘日志（Log 未注入时静默，不 panic）
-
 // Cfg 当前配置（COW 读：拿到的是不可变对象，无需再锁）
 func (a *AgentState) Cfg() *config.Config { return a.CfgRef.Load() }
-
-// CM 当前上下文管理器（/reset 后指向新会话）
 
 // CompressLogEntry 压缩日志条目（/status compress 字段）
 type CompressLogEntry struct {
@@ -154,7 +148,7 @@ type InjectInfo struct {
 }
 
 // NewAppState AppState 工厂（2026-08-31）：统一初始化事件广播集 + 消息队列 + 活动 drain + 轮次缓冲。
-// cfg 参数保留兼容（配置统一存于 AgentState.CfgRef）。
+// cfg 只用一处：启动时按 cfg.Data.Dir 找侧车目录，把 InjectSeq 抬到磁盘已有最大序号。
 func NewAppState(cfg *config.Config, root string, agent *AgentState) *AppState {
 	st := &AppState{
 		Root:         root,
@@ -171,7 +165,7 @@ func NewAppState(cfg *config.Config, root string, agent *AgentState) *AppState {
 	// → 新注入拿到同一个 id，AtomicWriteFile 直接盖掉旧侧车：旧消息里
 	// "昨天那张图"悄悄变成今天新注入的内容，全程无报错（已用测试复现）。
 	// 修法：启动时把 InjectSeq 抬到磁盘上已有的最大序号（/reset 会连目录一起
-	// RemoveAll 并归零，两条路径不冲突）。
+	// RemoveAll，但序号不再归零，所以两条路径都不冲突）。
 	dir := injectDir(cfg.Data.Dir)
 	st.InjectSeq = maxInjectSeq(dir)
 	// 顺带修可见性：会话里仍被引用的旧附件回填附件列表。此前重启后列表是空的，
@@ -196,7 +190,7 @@ func NewAppState(cfg *config.Config, root string, agent *AgentState) *AppState {
 }
 
 // agentRuntime CM/Agent/BG 三件套：/reset 整体重建，经 atomic.Pointer 原子换入
-// （2026-09-14 审计修：旧实现直接改 AgentState 字段——/inject 等不持运行锁的
+// （2026-09-14 审计修：旧实现直接改 AgentState 字段——/inject（该端点已删）等不持运行锁的
 // HTTP 路径与 /reset 并发时读写同一字段 → 数据竞争，且注入消息可能落进已废弃
 // 的旧 CM 丢失）
 type agentRuntime struct {
@@ -204,8 +198,6 @@ type agentRuntime struct {
 	Agent *agent.Agent
 	BG    *background.BackgroundOrchestrator
 }
-
-// AgentState 单个 agent 的全部运行时状态（单实例）
 
 // drainHandle 活动 drain 句柄（enqueueAndWake 返回；done 关闭即本轮结束））
 type drainHandle struct {
@@ -240,6 +232,7 @@ func makeCm(a *AgentState) *ctxmgr.Manager {
 		SummaryMaxChars:  cfg.Context.SummaryMaxChars,
 		StateMaxFiles:    cfg.Context.StateMaxFiles,
 		StateMaxChars:    cfg.Context.StateMaxChars,
+		SendThinkingBack: cfg.Context.SendThinkingBack,
 	}, sp, cfg.Data.Dir)
 	// 状态层接到工具表（每次建 Manager 都要接，见 statelayer.go）
 	wireStateLayer(m)
@@ -279,9 +272,3 @@ func pushCompressLog(a *AgentState, e ctxmgr.CompressEvent) {
 	})
 	a.logMu.Unlock()
 }
-
-// ---------- run 入口（对应 TS runOpt / drainLoop / startDrain；Go 侧 2026-09-14 起为 runBatch / runDrain / enqueueAndWake） ----------
-
-// runOpt 本实例的 run 选项（用户消息 / 插件经 POST /enqueue 投递共用；每轮现取最新配置）
-
-// AppState 单实例服务状态

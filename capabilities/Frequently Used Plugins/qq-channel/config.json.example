@@ -1,0 +1,30 @@
+{
+  "data_dir": "./data",
+  "data_root": "<数据目录根：okhuman-<端口> 的父目录（不是 okhuman-<端口> 目录本身）；env OKHUMAN_DATA_ROOT 优先，未设即不猜>",
+  "enabled": true,
+  "instances": [
+    {
+      "id": "<实例 id>",
+      "url": "http://127.0.0.1:<实例端口>"
+    }
+  ],
+  "bots": [
+    {
+      "app_id": "<QQ开放平台 app_id>",
+      "client_secret": "<QQ开放平台 client_secret，勿提交真实值>",
+      "channel_id": "c2c:<用户openid>",
+      "instance": "<实例 id>",
+      "max_msgs_per_min": 20
+    }
+  ],
+  "markdown_enabled": true,
+  "commands_enabled": true,
+  "command_openids": [],
+  "reconnect_ms": 3000,
+  "reauth_ms": 30000,
+  "heartbeat_ms": 30000,
+  "max_queue_per_min": 100,
+  "max_msg_chars": 4000,
+  "send_fail_stop": 5,
+  "ack_message": "收到"
+}
