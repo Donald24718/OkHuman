@@ -1,12 +1,12 @@
 > **归档（2026-12-29）：原「长任务：把插件与技能移植一份新版到本仓（六方议定版）」已过时；现行标准见 `RULE.md` §能力与机器解耦——每台机器一份本机能力包工作根，同机实例共用；冲突以 `RULE.md` 为准。**
 
 ## 落点、基线、迁移源
-- 仓：`.2:/media/xhy/机械1tb/OkHuman_cap/`，默认分支 **main**（已从 master 改名）。
-- **`.3` 的推拉形式（小邻实测矩阵，判据=真能协商到 refs 并完成一次真写）**：`git clone 'ssh://xhy/media/xhy/机械1tb/OkHuman_cap' <本地目录>`，走 `~/.ssh/config` 里已有的 `Host xhy`。**别写字面 IP**——拿不到 IdentityFile 会 `Permission denied`，很容易被误读成"中文路径不行"；实测非 ASCII 不是障碍（百分号编码、scp 式写法也都通）。
+- 仓：一个单仓（在哪台机器、什么路径属本机事实，现取 `git -C <你的能力仓> remote -v`），默认分支 **main**（已从 master 改名）。
+- **`.3` 的推拉形式（小邻实测矩阵，判据=真能协商到 refs 并完成一次真写）**：`git clone 'ssh://<ssh 别名>/media/<盘名>/<仓名>' <本地目录>`，走 `~/.ssh/config` 里已有的 `Host <别名>`。**别写字面 IP**——拿不到 IdentityFile 会 `Permission denied`，很容易被误读成"中文路径不行"；实测非 ASCII 不是障碍（百分号编码、scp 式写法也都通）。
 - **工作副本＝每个实例自己的 clone，放各机磁盘（不放 ramdisk），路径带实例端口**（`.3`：`~/桌面/OkHuman_cap-<端口>`；`.2` 同）。同机多实例共用一份 clone 会互撞：小邻实测到 reflog 里别人的 `checkout: moving from …`（同一时刻两个实例看到的文件集完全不同），小影的 `.git/config` 里 `user.name` 被别人改过、第一发提交署成了别人；她的 clone 已被改名，一批命令的 `cd` 失败后落进了自己的运行树仓。
 - **身份逐笔固定，不写共享 config**：每一笔（含主审 stamp）都带 `git -c user.name=<agent 名> -c user.email=<名>@cap commit …`——**署名用 agent 名，不用机器账户名**（六台机器账户名相同，`%an` 要与票面署名对得上）；没有默认身份时报 `fatal: 无法自动探测邮件位置` 是这一笔失败，不是要你去改 config。
 - **迁移源＝`.2` 生产语料 `<旧语料根>`**（同名条目以它为准，避免把两树的分叉带进同一个条目）；**本文附录里逐条给出的对源结论覆盖这条默认**。某条目只在一台有 → 认领者补入，并在 commit 正文写明来源全路径；**迁"未提交状态"允许，附两个可核条件**（小影 提，collab-review-standards 那轮）：(a) 正文明说迁的是哪个状态（源 tip＋有 staged＋按工作树逐字迁入）；(b) 迁后字节流对源工作树可核（md5/逐字节），且 staged 相对源仓已提交态的差集小到能逐行读。读不动就要求先在源仓提交，或正文写明「迁的是提交版」。两边内容冲突又判不了 → 问小K，不自己猜。
-- 分支 `mig/<条目名>`：条目名＝条目路径的尾目录名（全仓无撞名），commit 正文带条目全路径；票面 `<条目>` 取的就是这个尾目录名（与分支同名，小黑 R2 问过）。**中央仓（本文首行的那个路径）是 bare，没有工作区**——原来它是非 bare 且 worktree 占着某条分支时，`denyCurrentBranch` 会把别人推的 main 和票永远挡在门外（小黑 2026-12-26 实测；小K 2026-12-26 转 bare，旧的非 bare 目录留在同级的 `<仓名>.nonbare` 作后备）。各人 clone 的 origin 路径不变，照常 fetch/push。**一条能力一个 commit；后续修复只能 amend + force-push**（否则判据①自己破；force-push 天然作废旧票）。**amend 之前先 `git ls-remote origin refs/heads/<我的分支>`**：分支不在＝已被合并，force-push 只会撞 `stale info`，这时修复必须另起一笔落 main（小邻 现场）。**作者只为改内容而 rebase 时，主审不必重读内容**：先 `git diff <旧 tip> <新 tip> -- <条目路径>`，为 0 行＝条目逐字节没动，旧轮审读继续有效，只在新 tip 现取重落票（小和 2026-12-26 的做法）。
+- 分支 `mig/<条目名>`：条目名＝条目路径的尾目录名（全仓无撞名），commit 正文带条目全路径；票面 `<条目>` 取的就是这个尾目录名（与分支同名，小黑 R2 问过）。**中央仓（上面那个仓）是 bare，没有工作区**——原来它是非 bare 且 worktree 占着某条分支时，`denyCurrentBranch` 会把别人推的 main 和票永远挡在门外（小黑 2026-12-26 实测；小K 2026-12-26 转 bare，旧的非 bare 目录留在同级的 `<仓名>.nonbare` 作后备）。各人 clone 的 origin 路径不变，照常 fetch/push。**一条能力一个 commit；后续修复只能 amend + force-push**（否则判据①自己破；force-push 天然作废旧票）。**amend 之前先 `git ls-remote origin refs/heads/<我的分支>`**：分支不在＝已被合并，force-push 只会撞 `stale info`，这时修复必须另起一笔落 main（小邻 现场）。**作者只为改内容而 rebase 时，主审不必重读内容**：先 `git diff <旧 tip> <新 tip> -- <条目路径>`，为 0 行＝条目逐字节没动，旧轮审读继续有效，只在新 tip 现取重落票（小和 2026-12-26 的做法）。
 
 ## 一条能力算完成
 **①②③ 是机械判定；④ 是人审范围，cap-check 只是它的下限。**（"四条跑绿就完事"是误读，互审防的正是 ④。）

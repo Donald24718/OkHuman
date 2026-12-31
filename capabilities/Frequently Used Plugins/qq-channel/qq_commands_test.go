@@ -146,7 +146,7 @@ func TestMakeOnCommandClearStrips(t *testing.T) {
 	f := &fakeInstance{h: map[string]func(http.ResponseWriter){
 		"/strip-injects": jsonHandler(map[string]interface{}{
 			"ok": true, "stripped": []string{"inj-1", "inj-2"}, "count": 2,
-			"failed": []string{"inj-3: open /media/xhy/…/inj-3.json: no such file"},
+			"failed": []string{"inj-3: open /media/disk0/data/inj-3.json: no such file"},
 		}),
 	}}
 	srv := httptest.NewServer(f)
@@ -201,7 +201,7 @@ func TestMakeOnCommandTruncateReportsCountsNotPath(t *testing.T) {
 		},
 		"/hard-truncate": jsonHandler(map[string]interface{}{
 			"ok":     true,
-			"detail": "已剥离 2 个注入附件（换成文本存根，之后的调用不再发原内容）\n已裁掉最旧 53 条，全文已存档：/mnt/ramdisk/okhuman-8451/session-records/ctx-1-x.txt",
+			"detail": "已剥离 2 个注入附件（换成文本存根，之后的调用不再发原内容）\n已裁掉最旧 53 条，全文已存档：/mnt/data/okhuman-9001/session-records/ctx-1-x.txt",
 		}),
 	}}
 	srv := httptest.NewServer(f)

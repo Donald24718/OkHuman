@@ -15,7 +15,7 @@ mk(){ # mk <用例名> <期望 red|green> <内容…>
     red)   if [ "$code" -eq 1 ]; then echo "  ok   $name → 报（预期）"; else echo "  FAIL $name → 应报，实际退出 $code"; fail=1; fi;;
     green) if [ "$code" -eq 0 ]; then echo "  ok   $name → 不报（预期）"; else echo "  FAIL $name → 不该报，实际：$(printf '%s' "$out" | tail -1)"; fail=1; fi;;
   esac; }
-mk disk-table red    '挂载点 /media/xhy/mode 与 /media/ey/500g_mode 的对照表'
+mk disk-table red    '挂载点 /media/aa/mode 与 /media/bb/500g_mode 的对照表'
 mk bare-port-in-meta red '服务在 :8090 上应答'
 mk dated-mechanism green '跨机复制时 .so 只剩带版本号的副本（2026-12-13 实测），补法见同目录脚本'
 mk plain-mechanism green '重启一个单元会连带杀掉同 cgroup 里的脱管进程（2026-11-05 观测）'
@@ -27,7 +27,7 @@ mk css-border-box green 'CSS 重置：* { box-sizing: border-box; margin: 0; pad
 # 发现规则：分层路径（year/month/day/条目）里的条目也必须被发现——扫不到会返回 2，被误当"干净"
 n2="$t/nested/OkHuman_skill/year_2026/month_01/day_01/deep-entry"; mkdir -p "$n2"
 printf '{"name":"deep-entry","summary":"x","created":"2026-01-01","updated_at":"2026-01-01","keywords":"x"}\n' > "$n2/meta.json"
-printf '另一台在 /media/ey/500g_mode 上\n' > "$n2/doc.md"
+printf '另一台在 /media/bb/500g_mode 上\n' > "$n2/doc.md"
 code=$(bash "$root/tools/cap-check.sh" "$t/nested" >/dev/null 2>&1; echo $?)
 [ "$code" -eq 1 ] && echo "  ok   nested-entry → 分层路径也被发现（预期）" || { echo "  FAIL nested-entry → 发现规则漏了分层路径，退出 $code"; fail=1; }
 
